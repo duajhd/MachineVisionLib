@@ -1,0 +1,153 @@
+﻿{
+    "image":  "workpieces_16_mirror.png",
+    "training":  {
+                     "roi":  {
+                                 "x":  90.33,
+                                 "y":  58.29,
+                                 "width":  230,
+                                 "height":  196
+                             },
+                     "origin":  {
+                                    "x":  205.33,
+                                    "y":  156.29,
+                                    "kind":  "template_origin"
+                                }
+                 },
+    "pose_convention":  {
+                            "origin":  "template_origin",
+                            "angle_unit":  "deg",
+                            "positive_theta":  "image_y_down"
+                        },
+    "instances":  [
+                      {
+                          "id":  "part_1",
+                          "x":  205.33,
+                          "y":  156.29,
+                          "theta_deg":  0,
+                          "scale":  1,
+                          "mirrored":  false
+                      },
+                      {
+                          "id":  "part_2",
+                          "x":  486.8,
+                          "y":  170.35,
+                          "theta_deg":  -59.94,
+                          "scale":  1,
+                          "mirrored":  false
+                      },
+                      {
+                          "id":  "part_3",
+                          "x":  807.58,
+                          "y":  188.82,
+                          "theta_deg":  111.36,
+                          "scale":  1,
+                          "mirrored":  false
+                      },
+                      {
+                          "id":  "part_4",
+                          "x":  1080.73,
+                          "y":  158.46,
+                          "theta_deg":  24.32,
+                          "scale":  1,
+                          "mirrored":  false
+                      },
+                      {
+                          "id":  "part_5",
+                          "x":  1369.07,
+                          "y":  195.87,
+                          "theta_deg":  -48.03,
+                          "scale":  1,
+                          "mirrored":  false
+                      },
+                      {
+                          "id":  "part_6",
+                          "x":  188.61,
+                          "y":  410.04,
+                          "theta_deg":  -63.93,
+                          "scale":  1,
+                          "mirrored":  false
+                      },
+                      {
+                          "id":  "part_7",
+                          "x":  505.17,
+                          "y":  437.49,
+                          "theta_deg":  4.98,
+                          "scale":  1,
+                          "mirrored":  false
+                      },
+                      {
+                          "id":  "part_8",
+                          "x":  797.49,
+                          "y":  404.97,
+                          "theta_deg":  -92.02,
+                          "scale":  1,
+                          "mirrored":  false
+                      }
+                  ],
+    "distractors":  [
+                        {
+                            "id":  "part_9",
+                            "x":  1109.08,
+                            "y":  437.13,
+                            "theta_deg":  166.39,
+                            "scale":  1,
+                            "mirrored":  true
+                        },
+                        {
+                            "id":  "part_10",
+                            "x":  1389.03,
+                            "y":  409.3,
+                            "theta_deg":  121.59,
+                            "scale":  1,
+                            "mirrored":  true
+                        },
+                        {
+                            "id":  "part_11",
+                            "x":  177.51,
+                            "y":  646.14,
+                            "theta_deg":  155.71,
+                            "scale":  1,
+                            "mirrored":  true
+                        },
+                        {
+                            "id":  "part_12",
+                            "x":  509.84,
+                            "y":  685.28,
+                            "theta_deg":  127.51,
+                            "scale":  1,
+                            "mirrored":  true
+                        },
+                        {
+                            "id":  "part_13",
+                            "x":  799.76,
+                            "y":  679.98,
+                            "theta_deg":  -95.34,
+                            "scale":  1,
+                            "mirrored":  true
+                        },
+                        {
+                            "id":  "part_14",
+                            "x":  1107.89,
+                            "y":  661.91,
+                            "theta_deg":  -33,
+                            "scale":  1,
+                            "mirrored":  true
+                        },
+                        {
+                            "id":  "part_15",
+                            "x":  1390.98,
+                            "y":  669.63,
+                            "theta_deg":  -54.61,
+                            "scale":  1,
+                            "mirrored":  true
+                        },
+                        {
+                            "id":  "part_16",
+                            "x":  194.71,
+                            "y":  899.05,
+                            "theta_deg":  -105.93,
+                            "scale":  1,
+                            "mirrored":  true
+                        }
+                    ]
+}

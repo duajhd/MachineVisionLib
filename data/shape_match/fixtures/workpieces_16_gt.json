@@ -1,0 +1,135 @@
+﻿{
+    "image":  "workpieces_16.png",
+    "training":  {
+                     "roi":  {
+                                 "x":  78.39,
+                                 "y":  93.96,
+                                 "width":  210,
+                                 "height":  184
+                             },
+                     "origin":  {
+                                    "x":  183.39,
+                                    "y":  185.96,
+                                    "kind":  "template_origin"
+                                }
+                 },
+    "pose_convention":  {
+                            "origin":  "template_origin",
+                            "angle_unit":  "deg",
+                            "positive_theta":  "image_y_down"
+                        },
+    "instances":  [
+                      {
+                          "id":  "part_1",
+                          "x":  183.39,
+                          "y":  185.96,
+                          "theta_deg":  0,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_2",
+                          "x":  499.44,
+                          "y":  161.39,
+                          "theta_deg":  126.55,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_3",
+                          "x":  770.88,
+                          "y":  170,
+                          "theta_deg":  -59.22,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_4",
+                          "x":  1075.53,
+                          "y":  184.98,
+                          "theta_deg":  113.83,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_5",
+                          "x":  1378.28,
+                          "y":  166.99,
+                          "theta_deg":  115.08,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_6",
+                          "x":  201.21,
+                          "y":  425.81,
+                          "theta_deg":  133.15,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_7",
+                          "x":  479.13,
+                          "y":  436.36,
+                          "theta_deg":  -126.67,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_8",
+                          "x":  791.91,
+                          "y":  436.67,
+                          "theta_deg":  -149.49,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_9",
+                          "x":  1094.41,
+                          "y":  433.02,
+                          "theta_deg":  -52.3,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_10",
+                          "x":  1394.92,
+                          "y":  425.28,
+                          "theta_deg":  27.67,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_11",
+                          "x":  185.69,
+                          "y":  672.64,
+                          "theta_deg":  66.15,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_12",
+                          "x":  492.95,
+                          "y":  684.23,
+                          "theta_deg":  8.78,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_13",
+                          "x":  797.94,
+                          "y":  645.19,
+                          "theta_deg":  12.95,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_14",
+                          "x":  1100.69,
+                          "y":  680.06,
+                          "theta_deg":  45.98,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_15",
+                          "x":  1379.31,
+                          "y":  645.6,
+                          "theta_deg":  -93.09,
+                          "scale":  1
+                      },
+                      {
+                          "id":  "part_16",
+                          "x":  172.56,
+                          "y":  904.06,
+                          "theta_deg":  118.4,
+                          "scale":  1
+                      }
+                  ]
+}

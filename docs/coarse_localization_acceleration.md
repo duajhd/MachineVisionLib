@@ -1,0 +1,400 @@
+# Coarse Localization Acceleration
+
+## Phase 1 Scope
+
+Phase 1 adds runtime-only data structures for future edge-component proposal acceleration. It does not change the existing V1 coarse matching flow, does not implement connected-component proposal generation, and does not add parallel search.
+
+## New Structures
+
+- `ProposalParams`: configuration reserved for Phase 2 proposal extraction and bbox filtering.
+- `ComponentProposal`: future candidate region output from edge components.
+- `ModelBBoxHypothesis`: one template AABB hypothesis for a pyramid level, angle, and scale.
+- `ModelBBoxLUT`: a runtime cache of `ModelBBoxHypothesis` values.
+- `BBoxLUTBuildParams`: angle, scale, pyramid, and sampling settings for LUT construction.
+
+## BBox LUT Semantics
+
+The LUT is built from `ShapeTemplateModel` through the existing V1 `TemplatePyramid`. Each hypothesis is expressed in the corresponding pyramid level's coordinates.
+
+`bboxCenterOffsetFromOrigin` is the center of the transformed template contour AABB relative to the template origin. Phase 2 should use it to predict the template origin from a component bbox center:
+
+```text
+predictedOrigin = componentBox.center - bboxCenterOffsetFromOrigin
+```
+
+## BBox Similarity
+
+`isBBoxCompatible` and `computeBBoxSimilarity` use log-ratio errors for width, height, and aspect ratio. This score is only a high-recall proposal prior and must not replace Chamfer, orientation scoring, NMS, or refinement.
+
+## Phase 2 Integration Notes
+
+`EdgeComponentProposer` should build or receive a `ModelBBoxLUT`, query `findByLevel(params.pyramidLevel)`, and compare connected-component boxes against those hypotheses. Proposal generation should happen on a coarse pyramid level, using existing `ImagePyramid` / `TemplatePyramid` coordinate conventions.
+
+## Phase 2 EdgeComponentProposer
+
+`EdgeComponentProposer` generates high-recall candidate search windows from the current pyramid level image. It is a proposal stage only: it does not replace Chamfer scoring, orientation scoring, NMS, global fallback, or refinement, and it is not connected to the V1 coarse matching main flow yet.
+
+Inputs:
+
+- `grayLevel`: image at `ProposalParams::pyramidLevel`.
+- `ModelBBoxLUT`: angle-scale template AABB hypotheses.
+- `ProposalParams`: edge extraction, morphology, component filtering, bbox filtering, search margin, and debug settings.
+
+Output:
+
+- `std::vector<ComponentProposal>` sorted by `priorScore` descending.
+
+All proposal coordinates are in the current pyramid level coordinate system:
+
+- `componentBox`
+- `componentCentroid`
+- `predictedOrigin`
+- `searchWindow`
+
+### Phase 2 Flow
+
+```text
+grayLevel
+  -> ensure CV_8U grayscale
+  -> optional GaussianBlur
+  -> Canny edge map
+  -> morphology close / dilate edge support map
+  -> connectedComponentsWithStats
+  -> component area / bbox / centroid / edgePixelCount / edgeDensity
+  -> bbox LUT compatibility filtering
+  -> predictedOrigin = componentBox.center - bboxCenterOffsetFromOrigin
+  -> clamped searchWindow
+  -> proposal prior score
+  -> overlap deduplication and maxProposals limit
+```
+
+### Main Parameters
+
+- `cannyLow`, `cannyHigh`: Canny thresholds.
+- `morphRadius`, `closeIterations`, `dilateIterations`: edge support construction.
+- `minComponentArea`, `maxComponentArea`, `minComponentWidth`, `minComponentHeight`, `minEdgePixels`: component filtering.
+- `bboxLogWidthTolerance`, `bboxLogHeightTolerance`, `aspectLogTolerance`: loose bbox compatibility gates.
+- `searchMarginRatio`, `searchMarginMin`, `searchMarginMax`: local search window margin.
+- `angleToleranceDeg`, `scaleToleranceRatio`: local angle/scale ranges for future proposal search.
+- `expectedEdgeDensity`: normalization for proposal prior.
+- `maxProposals`, `mergeOverlappedProposals`, `proposalNmsIoU`: proposal count and deduplication.
+
+### Debug Output
+
+Debug output is disabled by default. Enable it with `debug`, `saveDebugImages`, `saveEdgeSupportDebug`, or `saveProposalDebug`.
+
+Files:
+
+- `proposal_edge.png`
+- `proposal_edge_support.png`
+- `proposal_overlay.png`
+
+`debugOutputDir` controls the output directory. If empty, files are written under `data/shape_match/reports`.
+
+### Phase 3 Notes
+
+`ProposalCoarseSearch` should consume `ComponentProposal::searchWindow`, `angleMinDeg`, `angleMaxDeg`, `scaleMin`, and `scaleMax` to generate local Chamfer/orientation candidate poses. It can then reuse existing V1 scoring pieces such as `FastPoseScorer`, `DistanceFieldBuilder`, and later top-K/NMS buffers after the local proposal search stage is added.
+
+## Phase 3 ProposalCoarseSearch
+
+`ProposalCoarseSearch` performs single-thread local coarse search inside proposal windows. It is not wired into `CoarseShapeMatcher::match()` by default, so existing V1 global coarse matching behavior is unchanged.
+
+Inputs:
+
+- `grayLevel`: current pyramid level image.
+- `ShapeTemplateModel`: V1 template model.
+- `std::vector<ComponentProposal>`: windows and angle/scale ranges generated by Phase 2.
+- `ProposalCoarseSearchParams`: local search, scoring, TopK/NMS, fallback suggestion, and timing settings.
+
+Output:
+
+- `ProposalCoarseSearchResult::candidates`: local coarse candidates sorted by score.
+- `ProposalCoarseSearchResult::stats`: counts, timing, and fallback suggestion.
+
+All `ComponentProposal` and `ProposalCoarseCandidate` coordinates are in `ProposalCoarseSearchParams::pyramidLevel` coordinates. Phase 3 does not map candidates back to the original image.
+
+### Phase 3 Flow
+
+```text
+grayLevel
+  -> ensure CV_8U grayscale
+  -> build scene gradients / edge map / distance field once
+  -> traverse each proposal.searchWindow
+  -> generate angle bins from angleMinDeg / angleMaxDeg
+  -> generate scale bins from scaleMin / scaleMax
+  -> score x/y/angle/scale poses with FastPoseScorer
+  -> combine scorer score with optional proposal prior
+  -> per-proposal TopK and global TopK
+  -> lightweight pose-level NMS
+  -> fallback suggestion when proposals/candidates are missing or weak
+```
+
+### Phase 3 Scoring
+
+The implementation reuses V1 `DistanceFieldBuilder` and `FastPoseScorer`. The distance field and orientation support are built once per input `grayLevel`, then shared by all local pose evaluations.
+
+Candidate fields include:
+
+- `position`, `angleDeg`, `scale`
+- `score`
+- `chamferScore`
+- `orientationScore`
+- `visibleRatio`
+- `proposalPrior`
+- `proposalId`
+- `pyramidLevel`
+
+`proposalPrior` is a small optional prior for ranking only. It is not a final match score and does not replace full verification/refinement.
+
+### Phase 3 Fallback Suggestion
+
+`searchLocal()` does not call global search directly. It sets `stats.fallbackSuggested` and `stats.fallbackReason` for the future main-flow integration layer.
+
+Current fallback reasons:
+
+- `no proposals`
+- `no valid proposal windows`
+- `no local candidate`
+- `best score below threshold`
+- invalid input or feature build failure
+
+### Phase 4 Plan
+
+Phase 4 should split work into `proposal x angle block x scale block` search jobs, give each worker a thread-local TopK, merge candidates after all jobs finish, and then run the same pose-level NMS. The existing `FastPoseScorer`, `DistanceFieldBuilder`, and candidate buffer concepts remain reusable.
+
+## Phase 4 SearchJobBuilder And Parallel Search
+
+Phase 4 adds job-based local coarse search without changing the default V1 `CoarseShapeMatcher::match()` flow.
+
+`SearchJobBuilder` converts `ComponentProposal` values into:
+
+- `ProposalSearchPlan`: one valid proposal's clamped `searchWindow`, angle bins, scale bins, and proposal prior.
+- `SearchJob`: a lightweight reference to one `ProposalSearchPlan` plus `angleBegin/angleEnd`, `scaleBegin/scaleEnd`, and `searchWindow`.
+- `SearchJobBuildResult`: all plans, jobs, valid/skipped proposal counts, total angle/scale bins, and block sizes used.
+
+Job granularity is:
+
+```text
+proposal x angle-block x scale-block
+```
+
+Tasks are not split by pixels. Pixel-level splitting would create too much scheduling overhead and would make each task too small to amortize scorer setup. Each job still scans its own `searchWindow` internally.
+
+### Parallel Strategy
+
+`ProposalCoarseSearch` now uses `SearchJobBuilder` for both single-thread and parallel execution. Parallel mode uses QtConcurrent with a local `QThreadPool`; it does not modify the global thread pool.
+
+The parallel stage:
+
+```text
+build scene features once
+  -> build search jobs
+  -> split jobs into chunks
+  -> each worker owns a FastPoseScorer and thread-local TopK
+  -> merge thread-local candidates
+  -> global TopK truncation
+  -> pose-level NMS
+```
+
+No worker writes global candidates inside the pose loop. `cv::Mat` scene data, model data, proposals, and plans are shared read-only.
+
+### Phase 4 Parameters
+
+- `useParallel`: enables the QtConcurrent path when possible.
+- `numThreads`: requested worker count, default 4.
+- `forceSingleThread`: forces serial job execution for tests and debugging.
+- `angleBlockSize`, `scaleBlockSize`: job split granularity.
+- `autoTuneJobGranularity`: if initial jobs are too few, rebuilds jobs with block size 1.
+- `minJobsPerThread`: target lower bound for job count.
+- `threadLocalTopK`: candidates retained by each worker before merge.
+- `globalTopK`: candidates retained after merge and before NMS.
+
+### Phase 4 Stats
+
+`ProposalCoarseSearchStats` now records:
+
+- `jobCount`, `planCount`
+- `validProposalCount`, `skippedProposalCount`
+- `requestedThreads`, `usedThreads`, `parallelUsed`
+- `angleBlockSizeUsed`, `scaleBlockSizeUsed`
+- `jobBuildTimeMs`, `parallelSearchTimeMs`, `mergeTimeMs`
+- `threadLocalCandidateCount`, `mergedCandidateCount`
+
+Fallback remains suggestion-only. `searchLocal()` returns `fallbackSuggested` and `fallbackReason`; it does not call global search itself.
+
+### Phase 5 Plan
+
+Phase 5 should add a guarded main-flow switch that runs `EdgeComponentProposer`, then `ProposalCoarseSearch`, and falls back to the existing global coarse search on disabled proposals, empty proposals, empty jobs, no local candidates, or weak local scores. This keeps proposal failure from changing existing recall semantics.
+
+## Phase 5 Main-Flow Integration
+
+Phase 5 wires the proposal path into the V1 coarse matcher behind explicit switches. The default configuration remains compatible with the existing behavior: `useComponentProposal=false` and `useProposalCoarseSearch=false`, so `CoarseShapeMatcher::match()` still starts with the existing global coarse search.
+
+When both switches are enabled, the first coarse level can run:
+
+```text
+EdgeComponentProposer
+  -> ProposalCoarseSearch
+  -> ProposalCandidateAdapter
+  -> existing pyramid local refinement / final ranking
+```
+
+If the proposal path is disabled or fails and `fallbackToGlobalCoarse=true`, the matcher calls the same existing global coarse search path used before Phase 5. The fallback does not use a simplified replacement search.
+
+### Phase 5 Switches
+
+- `useComponentProposal`: enables edge-component proposal generation.
+- `useProposalCoarseSearch`: enables local coarse search inside proposal windows.
+- `fallbackToGlobalCoarse`: allows failed proposal runs to fall back to global coarse search.
+- `compareWithGlobalCoarse`: runs global coarse search for timing/score comparison while keeping the proposal result as the normal success path.
+- `mergeProposalAndGlobalCandidates`: optionally merges same-level proposal and global initial candidates before existing downstream selection.
+- `proposalBestScoreFallbackThreshold`: triggers fallback when the best proposal candidate is too weak.
+- `maxProposalCountBeforeFallback`: triggers fallback in cluttered scenes where proposals are too numerous to be useful.
+
+### Phase 5 Fallback Reasons
+
+`CoarseLocalizationPipelineStats::fallbackReason` records:
+
+- `ProposalDisabled`: proposal switches are off; this is the default global path, not an error fallback.
+- `NoProposal`: `EdgeComponentProposer` produced no proposals.
+- `TooManyProposals`: proposal count exceeded `maxProposalCountBeforeFallback`.
+- `NoSearchJobs`: proposal local search produced no jobs.
+- `NoLocalCandidate`: local proposal search produced no candidates.
+- `BestScoreBelowThreshold`: best proposal score was below `proposalBestScoreFallbackThreshold`.
+- `ProposalSearchFailed`: invalid proposal input, empty bbox LUT, or an exception in the proposal path.
+- `ForcedGlobalCompare`: reserved for explicit comparison/debug modes.
+
+### Candidate Coordinates
+
+`ComponentProposal` and `ProposalCoarseCandidate` stay in `ProposalParams::pyramidLevel` coordinates. `ProposalCandidateAdapter` converts proposal candidates into V1 `CoarseCandidate` values for the target downstream level. Position is scaled between pyramid levels with the existing `0.5^level` convention; angle and shape scale are preserved.
+
+In the current main-flow integration, proposal candidates are converted to the same initial proposal level and then refined by the existing V1 pyramid descent. Tests also cover level-3 to level-0 coordinate conversion.
+
+### Phase 5 Stats
+
+`CoarseMatchReport::coarsePipelineStats` records the selected path, fallback reason, whether proposal/global/fallback were used, proposal/global/final candidate counts, best scores, proposal job/scored-pose counts, used threads, and timing for bbox LUT build, proposal generation, proposal coarse search, global coarse search, candidate conversion, and total coarse pipeline time. The report writer includes these fields in JSON and summary output.
+
+### Phase 6 Plan
+
+Phase 6 should focus on observability and tuning: proposal overlay, coarse-candidate overlay, selected local response maps, benchmark CSV/JSON output, and parameter tuning for Canny thresholds, morphology radius, bbox tolerances, search margin, proposal score threshold, and proposal count fallback limits.
+
+## Phase 6 Debug And Benchmark
+
+Phase 6 adds observability around the V1 coarse localization acceleration path. These tools are auxiliary: debug is disabled by default and does not change matching results.
+
+### Debug Visualization
+
+`CoarseDebugParams` controls all debug output:
+
+- `enabled`: master debug switch.
+- `outputDir`: output root, default `debug_coarse`.
+- `saveProposalOverlay`: writes `003_proposals_overlay.png`.
+- `saveCandidateOverlay`: writes `004_candidates_overlay.png`.
+- `saveEdgeDebug`: writes `001_edge.png` and `002_edge_support.png`.
+- `saveLocalResponseMaps`: writes selected local heatmaps under `response_maps/`.
+- `saveStatsText` / `saveStatsJson`: writes `006_stats.txt` and `005_stats.json`.
+
+`CoarseDebugVisualizer::drawProposals()` draws component boxes, search windows, predicted origins, proposal ids, priors, bbox similarity, and angle ranges. `drawCandidates()` draws local coarse candidates, scores, angle/scale, proposal ids, and the related search window when available.
+
+The standard output layout is:
+
+```text
+debug_coarse/
+  000_input_level.png
+  001_edge.png
+  002_edge_support.png
+  003_proposals_overlay.png
+  004_candidates_overlay.png
+  005_stats.json
+  006_stats.txt
+  response_maps/
+    p0_a0p00_s1p000_score.png
+    p0_a0p00_s1p000_overlay.png
+```
+
+File writes are best-effort. Failure to create a debug image or report returns `false` from the debug helper but does not change the matching path.
+
+### Local Response Maps
+
+`LocalResponseMapDebugger` computes a small number of local score maps by reusing the same V1 `FastPoseScorer` / distance-field scoring path used by `ProposalCoarseSearch`.
+
+Response maps are deliberately limited:
+
+- At most `maxResponseMapProposals` proposals are used.
+- Proposals are selected by `priorScore` when `responseMapUseTopProposalsOnly=true`.
+- The selected angle/scale is the top candidate pose for that proposal when available; otherwise the proposal range center is used.
+- The map is local to `ComponentProposal::searchWindow`.
+
+For a response map:
+
+```text
+response.at<float>(localY, localX)
+  corresponds to current pyramid-level coordinate:
+  x = searchWindow.x + localX
+  y = searchWindow.y + localY
+```
+
+The implementation saves normalized heatmap PNGs and optional overlays only; it does not save every angle-scale response surface and does not run inside the parallel job loop.
+
+### Benchmark Output
+
+`CoarseBenchmarkRecord` converts `CoarseMatchReport::coarsePipelineStats` plus the active proposal parameters into stable CSV/JSON records. The records include:
+
+- path and fallback reason
+- proposal/global/final candidate counts
+- proposal job count and used thread count
+- best proposal/global/final scores
+- bbox LUT, proposal generation, proposal coarse, global coarse, and total timing
+- proposal pyramid level, Canny thresholds, morphology radius, bbox tolerances, search margin, and fallback threshold
+- optional ground-truth error fields
+
+`BenchmarkReportWriter::writeCsv()` writes a fixed header row. `writeJson()` writes a root object with a `records` array and nested `timing`, `counts`, `scores`, `params`, and `groundTruth` objects.
+
+### Benchmark Runner
+
+`benchmark_coarse` is a console runner using a deterministic synthetic rectangle model and scene. It does not depend on UI code.
+
+Example:
+
+```text
+benchmark_coarse --out-dir data/shape_match/reports/phase6_benchmark --repeat 3
+benchmark_coarse --out-dir data/shape_match/reports/phase6_sweep --repeat 1 --sweep --max-sweep-cases 20
+benchmark_coarse --run-global --run-proposal --run-fallback
+```
+
+The runner writes:
+
+- `coarse_benchmark.csv`
+- `coarse_benchmark.json`
+- a console summary with case name, path, proposal count, job count, fallback flag, best score, and elapsed time.
+
+The current runner is intentionally minimal and synthetic. Industrial image/model loading can be added later without changing the report format.
+
+### Parameter Sweep
+
+`CoarseBenchmarkRunner::buildSweepConfigs()` generates bounded proposal-path configurations. The sweep is capped by `maxSweepCases` to avoid combinatorial explosion.
+
+Supported sweep dimensions:
+
+- `ProposalParams::pyramidLevel`
+- `ProposalParams::cannyLow`
+- `ProposalParams::cannyHigh`
+- `ProposalParams::morphRadius`
+- `bboxLogWidthTolerance`, `bboxLogHeightTolerance`, `aspectLogTolerance`
+- `ProposalParams::searchMarginRatio`
+- `proposalBestScoreFallbackThreshold`
+
+Sweep is disabled by default. Use it to compare proposal counts, fallback frequency, best score, and total coarse pipeline time.
+
+### Recommended Tuning Order
+
+1. Fix a global-only baseline and keep its score/timing as the recall reference.
+2. Tune `pyramidLevel`; too high loses details, too low keeps fragmented edges.
+3. Tune `cannyLow`, `cannyHigh`, and `morphRadius` until proposal counts are stable.
+4. Tune bbox tolerances for recall first; overly strict thresholds cause missed proposals.
+5. Tune `searchMarginRatio` to balance coverage and local search cost.
+6. Tune `proposalBestScoreFallbackThreshold` so weak proposal paths reliably fall back to global coarse search.
+
+### Phase 7 Plan
+
+Phase 7 should use the CSV/JSON output to build robustness suites for occlusion, broken edges, cluttered backgrounds, and nearby multiple targets. Default parameters should be selected by recall, fallback frequency, timing, and top-pose error against ground truth.
