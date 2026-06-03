@@ -10,10 +10,13 @@
 #include "VisionTools/ImageView.h"
 #include "VisionTools/Matching/CandidateGenerationTypes.h"
 #include "VisionTools/Matching/ContourCoarseMatcher.h"
+#include "VisionTools/Matching/FullResContourRTableVoter.h"
 #include "VisionTools/Matching/GrayMatcher.h"
 #include "VisionTools/Matching/ImagePreprocessor.h"
+#include "VisionTools/Matching/PyramidShapeMatcher.h"
 #include "VisionTools/Matching/ShapeMatchGeometry.h"
 #include "VisionTools/Matching/ShapeMatchImageUtils.h"
+#include "VisionTools/Matching/ShapeMatchV2.h"
 #include "VisionTools/Matching/TemplateBuilder.h"
 
 #include <QCoreApplication>
@@ -21,12 +24,14 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QImageReader>
 #include <QDebug>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLineF>
+#include <QMap>
 #include <QPainter>
 #include <QPointF>
 #include <QSaveFile>
@@ -41,6 +46,9 @@
 #include <limits>
 #include <random>
 #include <QStringList>
+#include <utility>
+
+#include <opencv2/imgproc.hpp>
 
 namespace {
 
@@ -64,6 +72,7 @@ constexpr char findCircleCalipersToolId[] = "FindCircleCalipers_1";
 constexpr char singleCaliperToolId[] = "SingleCaliperDebug_1";
 constexpr char grayMatchToolId[] = "GrayMatch_1";
 constexpr char shapeMatchToolId[] = "ShapeMatch_1";
+constexpr char shapeMatchV2ToolId[] = "ShapeMatchV2_1";
 
 VisionTools::RobustLossType robustLossFromName(const QString& lossType)
 {
@@ -180,6 +189,14 @@ cv::Rect axisAlignedRectFromRectangle2(const VisionTools::Matching::ShapeMatch::
     return {x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)};
 }
 
+QString shapeMatchReportDir()
+{
+    QString baseDir = QDir::currentPath();
+    QDir dir(baseDir);
+    dir.mkpath(QStringLiteral("shape_match/reports"));
+    return dir.filePath(QStringLiteral("shape_match/reports"));
+}
+
 VisionTools::Matching::ShapeMatch::ShapeMatchParams uiShapeMatchParams(const QVariantMap& overrides = QVariantMap())
 {
     using namespace VisionTools::Matching::ShapeMatch;
@@ -226,6 +243,323 @@ VisionTools::Matching::ShapeMatch::ShapeMatchParams uiShapeMatchParams(const QVa
     params.response.keepBestResponseMap = true;
     params.normalize();
     return params;
+}
+
+VisionTools::Matching::ShapeMatchV2::Options uiShapeMatchV2Options(const QVariantMap& overrides = QVariantMap())
+{
+    VisionTools::Matching::ShapeMatchV2::Options options;
+    options.numFeatures = intParam(overrides, QStringLiteral("v2NumFeatures"), options.numFeatures);
+    options.weakThreshold = intParam(overrides, QStringLiteral("v2WeakThreshold"),
+                                     intParam(overrides, QStringLiteral("cannyLow"), options.weakThreshold));
+    options.strongThreshold = intParam(overrides, QStringLiteral("v2StrongThreshold"),
+                                       intParam(overrides, QStringLiteral("cannyHigh"), options.strongThreshold));
+    options.nmsKernelSize = intParam(overrides, QStringLiteral("v2NmsKernelSize"), options.nmsKernelSize);
+    options.spreadT = intParam(overrides, QStringLiteral("v2SpreadT"), options.spreadT);
+    options.minFeatureDistance = intParam(overrides, QStringLiteral("v2MinFeatureDistance"), options.minFeatureDistance);
+    options.stride = intParam(overrides, QStringLiteral("v2Stride"), options.stride);
+    options.similarityThreshold = doubleParam(overrides, QStringLiteral("v2SimilarityThreshold"), options.similarityThreshold);
+    options.enableDebug = boolParam(overrides, QStringLiteral("v2EnableDebug"), true);
+    options.normalize();
+    return options;
+}
+
+cv::Mat buildShapeMatchV2ForegroundMask(const cv::Mat& grayRoi, const QVariantMap& uiParams)
+{
+    using namespace VisionTools::Matching::ShapeMatch;
+
+    if (grayRoi.empty() || grayRoi.type() != CV_8UC1) {
+        return {};
+    }
+    const ShapeMatchParams params = uiShapeMatchParams(uiParams);
+    cv::Mat mask;
+    if (params.segmentation.mode == ThresholdMode::Otsu) {
+        cv::threshold(grayRoi, mask, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
+    } else if (params.segmentation.mode == ThresholdMode::Adaptive) {
+        cv::adaptiveThreshold(grayRoi, mask, 255, cv::ADAPTIVE_THRESH_MEAN_C, cv::THRESH_BINARY, 31, 5);
+    } else {
+        cv::inRange(grayRoi, cv::Scalar(params.segmentation.thresholdLow), cv::Scalar(params.segmentation.thresholdHigh), mask);
+    }
+    if (params.segmentation.invert) {
+        cv::bitwise_not(mask, mask);
+    }
+    auto normalizeOddKernel = [](int value) {
+        if (value <= 0) {
+            return 0;
+        }
+        return value | 1;
+    };
+    const int openSize = normalizeOddKernel(params.segmentation.morphOpenSize);
+    const int closeSize = normalizeOddKernel(params.segmentation.morphCloseSize);
+    if (openSize > 0) {
+        const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(openSize, openSize));
+        cv::morphologyEx(mask, mask, cv::MORPH_OPEN, kernel);
+    }
+    if (closeSize > 0) {
+        const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(closeSize, closeSize));
+        cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, kernel);
+    }
+    return mask;
+}
+
+struct ShapeMatchV2Region
+{
+    cv::Mat mask;
+    std::vector<cv::Point> contour;
+    cv::Rect bbox;
+    int area = 0;
+    bool valid = false;
+};
+
+ShapeMatchV2Region largestShapeMatchV2Region(const cv::Mat& mask)
+{
+    ShapeMatchV2Region region;
+    if (mask.empty() || mask.size().area() <= 0 || mask.channels() != 1) {
+        return region;
+    }
+
+    cv::Mat binary;
+    cv::compare(mask, 0, binary, cv::CMP_GT);
+
+    cv::Mat labels;
+    cv::Mat stats;
+    cv::Mat centroids;
+    const int labelCount = cv::connectedComponentsWithStats(binary, labels, stats, centroids, 8, CV_32S);
+    int bestLabel = -1;
+    int bestArea = 0;
+    for (int label = 1; label < labelCount; ++label) {
+        const int area = stats.at<int>(label, cv::CC_STAT_AREA);
+        if (area > bestArea) {
+            bestArea = area;
+            bestLabel = label;
+        }
+    }
+    if (bestLabel < 0 || bestArea <= 0) {
+        return region;
+    }
+
+    cv::Mat bestLabelMask;
+    cv::compare(labels, bestLabel, bestLabelMask, cv::CMP_EQ);
+    region.mask = cv::Mat::zeros(mask.size(), CV_8UC1);
+    region.mask.setTo(255, bestLabelMask);
+    region.area = bestArea;
+    region.bbox = cv::Rect(stats.at<int>(bestLabel, cv::CC_STAT_LEFT),
+                           stats.at<int>(bestLabel, cv::CC_STAT_TOP),
+                           stats.at<int>(bestLabel, cv::CC_STAT_WIDTH),
+                           stats.at<int>(bestLabel, cv::CC_STAT_HEIGHT));
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(region.mask.clone(), contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+    auto bestContour = std::max_element(contours.begin(), contours.end(), [](const auto& a, const auto& b) {
+        return std::abs(cv::contourArea(a)) < std::abs(cv::contourArea(b));
+    });
+    if (bestContour == contours.end() || bestContour->size() < 2) {
+        return region;
+    }
+
+    region.contour = *bestContour;
+    region.valid = true;
+    return region;
+}
+
+void addShapeMatchV2ContourOverlay(VisionDisplay::VisionDisplayItem* display,
+                                   const QString& overlayId,
+                                   const std::vector<cv::Point>& contour,
+                                   const QPointF& imageOffset)
+{
+    if (!display || contour.size() < 2) {
+        return;
+    }
+
+    constexpr int kMaxOverlayPoints = 2500;
+    const int step = contour.size() > static_cast<size_t>(kMaxOverlayPoints)
+        ? static_cast<int>(std::ceil(static_cast<double>(contour.size()) / kMaxOverlayPoints))
+        : 1;
+
+    VisionDisplay::VisionDisplayOverlayData overlay;
+    VisionDisplay::OverlayPolyline polyline;
+    polyline.color = QColor(255, 190, 40);
+    polyline.width = 2.0;
+    polyline.points.reserve(static_cast<qsizetype>(std::min<int>(kMaxOverlayPoints, static_cast<int>(contour.size())) + 1));
+    for (int i = 0; i < static_cast<int>(contour.size()) && polyline.points.size() < kMaxOverlayPoints; i += step) {
+        const cv::Point& point = contour[static_cast<size_t>(i)];
+        polyline.points.push_back(QPointF(imageOffset.x() + point.x, imageOffset.y() + point.y));
+    }
+    if (polyline.points.size() >= 2) {
+        polyline.points.push_back(polyline.points.front());
+        overlay.polylines.push_back(polyline);
+    }
+    display->setOverlayData(overlayId, overlay);
+}
+
+cv::Mat makeShapeMatchGlobalEdgeImage(const cv::Mat& gray0,
+                                      const VisionTools::Matching::ShapeMatch::EdgeExtractParam& edgeParams)
+{
+    if (gray0.empty() || gray0.type() != CV_8UC1) {
+        return {};
+    }
+
+    cv::Mat input = gray0;
+    cv::Mat blurred;
+    if (edgeParams.gaussianSigma > 0.0) {
+        cv::GaussianBlur(gray0, blurred, cv::Size(), edgeParams.gaussianSigma, edgeParams.gaussianSigma);
+        input = blurred;
+    }
+
+    const int aperture = edgeParams.sobelAperture == 5 || edgeParams.sobelAperture == 7 ? edgeParams.sobelAperture : 3;
+    cv::Mat edge;
+    cv::Canny(input,
+              edge,
+              std::max(0.0, edgeParams.cannyLow),
+              std::max(edgeParams.cannyLow + 1.0, edgeParams.cannyHigh),
+              aperture,
+              edgeParams.useL2Gradient);
+    cv::Mat binary;
+    cv::threshold(edge, binary, 0, 255, cv::THRESH_BINARY);
+    return binary;
+}
+
+QImage matToQImageCopy(const cv::Mat& input)
+{
+    if (input.empty()) {
+        return {};
+    }
+
+    cv::Mat mat8;
+    if (input.depth() == CV_8U) {
+        mat8 = input;
+    } else {
+        double minValue = 0.0;
+        double maxValue = 0.0;
+        cv::minMaxLoc(input.reshape(1), &minValue, &maxValue);
+        if (std::isfinite(minValue) && std::isfinite(maxValue) && maxValue > minValue) {
+            input.convertTo(mat8, CV_8U, 255.0 / (maxValue - minValue), -255.0 * minValue / (maxValue - minValue));
+        } else {
+            input.convertTo(mat8, CV_8U);
+        }
+    }
+
+    if (mat8.channels() == 1) {
+        return QImage(mat8.data,
+                      mat8.cols,
+                      mat8.rows,
+                      static_cast<int>(mat8.step),
+                      QImage::Format_Grayscale8)
+            .copy();
+    }
+    if (mat8.channels() == 3) {
+        cv::Mat rgb;
+        cv::cvtColor(mat8, rgb, cv::COLOR_BGR2RGB);
+        return QImage(rgb.data,
+                      rgb.cols,
+                      rgb.rows,
+                      static_cast<int>(rgb.step),
+                      QImage::Format_RGB888)
+            .copy();
+    }
+    if (mat8.channels() == 4) {
+        cv::Mat rgba;
+        cv::cvtColor(mat8, rgba, cv::COLOR_BGRA2RGBA);
+        return QImage(rgba.data,
+                      rgba.cols,
+                      rgba.rows,
+                      static_cast<int>(rgba.step),
+                      QImage::Format_RGBA8888)
+            .copy();
+    }
+    return {};
+}
+
+bool saveMatPng(const QString& path, const cv::Mat& mat, QString* errorMessage)
+{
+    const QImage image = matToQImageCopy(mat);
+    if (image.isNull()) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("empty or unsupported image");
+        }
+        return false;
+    }
+    if (!image.save(path, "PNG")) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("QImage::save failed");
+        }
+        return false;
+    }
+    return true;
+}
+
+void drawRectangle2(cv::Mat& canvas,
+                    const VisionTools::Matching::ShapeMatch::Rectangle2f& rect,
+                    const cv::Scalar& color,
+                    int thickness)
+{
+    if (canvas.empty() || !rect.isValid()) {
+        return;
+    }
+    const std::vector<cv::Point2f> corners = VisionTools::Matching::ShapeMatch::rectangle2Corners(rect);
+    if (corners.size() != 4) {
+        return;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const cv::Point2f& a = corners[static_cast<size_t>(i)];
+        const cv::Point2f& b = corners[static_cast<size_t>((i + 1) % 4)];
+        cv::line(canvas,
+                 cv::Point(cvRound(a.x), cvRound(a.y)),
+                 cv::Point(cvRound(b.x), cvRound(b.y)),
+                 color,
+                 thickness,
+                 cv::LINE_AA);
+    }
+}
+
+cv::Mat makeRectangle2Visualization(const cv::Mat& gray2,
+                                    const VisionTools::Matching::ShapeMatch::ContourCoarseResult& contourCoarse)
+{
+    if (gray2.empty()) {
+        return {};
+    }
+
+    cv::Mat gray8;
+    if (gray2.type() == CV_8UC1) {
+        gray8 = gray2;
+    } else {
+        gray2.convertTo(gray8, CV_8U);
+    }
+    cv::Mat canvas;
+    cv::cvtColor(gray8, canvas, cv::COLOR_GRAY2BGR);
+
+    for (const auto& rectangle : contourCoarse.rejectedRectangles) {
+        drawRectangle2(canvas, rectangle.rect2, cv::Scalar(80, 80, 255), 1);
+    }
+    for (const auto& rectangle : contourCoarse.acceptedRectangles) {
+        drawRectangle2(canvas, rectangle.rect2, cv::Scalar(80, 220, 120), 2);
+    }
+    for (const auto& rectangle : contourCoarse.rectangles) {
+        if (!rectangle.accepted) {
+            continue;
+        }
+        cv::circle(canvas,
+                   cv::Point(cvRound(rectangle.rect2.center.x), cvRound(rectangle.rect2.center.y)),
+                   2,
+                   cv::Scalar(255, 190, 40),
+                   cv::FILLED,
+                   cv::LINE_AA);
+    }
+    return canvas;
+}
+
+QJsonObject saveShapeMatchV1Visualizations(const cv::Mat& gray0,
+                                           const VisionTools::Matching::ShapeMatch::ShapeMatchParams& params,
+                                           const VisionTools::Matching::ShapeMatch::ImagePreprocessResult& preprocess,
+                                           const VisionTools::Matching::ShapeMatch::ContourCoarseResult& contourCoarse)
+{
+    Q_UNUSED(gray0)
+    Q_UNUSED(params)
+    Q_UNUSED(preprocess)
+    Q_UNUSED(contourCoarse)
+    QJsonObject files;
+    files.insert(QStringLiteral("enabled"), false);
+    files.insert(QStringLiteral("message"), QStringLiteral("image saving disabled"));
+    return files;
 }
 
 QRect normalizedImageRect(double x, double y, double width, double height, const QSize& imageSize)
@@ -359,12 +693,166 @@ QJsonObject poseToJson(const VisionTools::Matching::ShapeMatch::Pose2D& pose)
     return object;
 }
 
+QJsonObject pointToJson(const QPointF& point)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("x"), point.x());
+    object.insert(QStringLiteral("y"), point.y());
+    return object;
+}
+
+QJsonObject rectFToJson(const QRectF& rect)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("x"), rect.x());
+    object.insert(QStringLiteral("y"), rect.y());
+    object.insert(QStringLiteral("width"), rect.width());
+    object.insert(QStringLiteral("height"), rect.height());
+    return object;
+}
+
+bool readDoubleField(const QJsonObject& object, const QString& key, double* value)
+{
+    const QJsonValue jsonValue = object.value(key);
+    if (!jsonValue.isDouble()) {
+        return false;
+    }
+    *value = jsonValue.toDouble();
+    return std::isfinite(*value);
+}
+
+bool parseRectFObject(const QJsonObject& object, QRectF* rect)
+{
+    double x = 0.0;
+    double y = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+    if (!readDoubleField(object, QStringLiteral("x"), &x)
+        || !readDoubleField(object, QStringLiteral("y"), &y)
+        || !readDoubleField(object, QStringLiteral("width"), &width)
+        || !readDoubleField(object, QStringLiteral("height"), &height)) {
+        return false;
+    }
+    *rect = QRectF(x, y, width, height);
+    return rect->isValid();
+}
+
+bool parsePointFObject(const QJsonObject& object, QPointF* point)
+{
+    double x = 0.0;
+    double y = 0.0;
+    if (!readDoubleField(object, QStringLiteral("x"), &x)
+        || !readDoubleField(object, QStringLiteral("y"), &y)) {
+        return false;
+    }
+    *point = QPointF(x, y);
+    return true;
+}
+
+bool parseShapeGroundTruthDocument(const QJsonDocument& document,
+                                   const QString& path,
+                                   ShapeGroundTruthData* groundTruth,
+                                   QString* errorMessage)
+{
+    if (!document.isObject()) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("root JSON value is not an object");
+        }
+        return false;
+    }
+
+    const QJsonObject root = document.object();
+    ShapeGroundTruthData parsed;
+    parsed.path = path;
+    parsed.schema = root.value(QStringLiteral("schema")).toString();
+    parsed.imagePath = root.value(QStringLiteral("image")).toString();
+    parsed.templateName = root.value(QStringLiteral("template")).toString();
+    parsed.source = root.value(QStringLiteral("source")).toString();
+
+    const QJsonObject training = root.value(QStringLiteral("training")).toObject();
+    if (!parseRectFObject(training.value(QStringLiteral("roi")).toObject(), &parsed.trainingRoi)) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("training.roi is missing or invalid");
+        }
+        return false;
+    }
+    const QJsonObject origin = training.value(QStringLiteral("origin")).toObject();
+    if (!parsePointFObject(origin, &parsed.trainingOrigin)) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("training.origin is missing or invalid");
+        }
+        return false;
+    }
+    parsed.trainingOriginKind = origin.value(QStringLiteral("kind")).toString();
+
+    const QJsonArray instances = root.value(QStringLiteral("instances")).toArray();
+    if (instances.isEmpty()) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("instances is empty");
+        }
+        return false;
+    }
+
+    parsed.instances.reserve(static_cast<size_t>(instances.size()));
+    for (const QJsonValue& value : instances) {
+        const QJsonObject item = value.toObject();
+        ShapeGroundTruthInstance instance;
+        instance.id = item.value(QStringLiteral("id")).toString();
+        if (!readDoubleField(item, QStringLiteral("x"), &instance.x)
+            || !readDoubleField(item, QStringLiteral("y"), &instance.y)
+            || !readDoubleField(item, QStringLiteral("theta_deg"), &instance.thetaDeg)) {
+            if (errorMessage) {
+                *errorMessage = QStringLiteral("instance %1 is missing x/y/theta_deg")
+                                    .arg(instance.id.isEmpty() ? QStringLiteral("<unknown>") : instance.id);
+            }
+            return false;
+        }
+        instance.scale = item.value(QStringLiteral("scale")).toDouble(1.0);
+        instance.score = item.value(QStringLiteral("score")).toDouble(0.0);
+        parsed.instances.push_back(instance);
+    }
+
+    parsed.valid = true;
+    *groundTruth = std::move(parsed);
+    return true;
+}
+
+QJsonObject shapeGroundTruthToJson(const ShapeGroundTruthData& groundTruth)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("valid"), groundTruth.valid);
+    object.insert(QStringLiteral("path"), groundTruth.path);
+    object.insert(QStringLiteral("schema"), groundTruth.schema);
+    object.insert(QStringLiteral("image"), groundTruth.imagePath);
+    object.insert(QStringLiteral("template"), groundTruth.templateName);
+    object.insert(QStringLiteral("source"), groundTruth.source);
+    object.insert(QStringLiteral("trainingRoi"), rectFToJson(groundTruth.trainingRoi));
+    object.insert(QStringLiteral("trainingOrigin"), pointToJson(groundTruth.trainingOrigin));
+    object.insert(QStringLiteral("trainingOriginKind"), groundTruth.trainingOriginKind);
+    object.insert(QStringLiteral("instanceCount"), static_cast<int>(groundTruth.instances.size()));
+    return object;
+}
+
+QJsonObject groundTruthInstanceToJson(const ShapeGroundTruthInstance& instance)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("id"), instance.id);
+    object.insert(QStringLiteral("x"), instance.x);
+    object.insert(QStringLiteral("y"), instance.y);
+    object.insert(QStringLiteral("thetaDeg"), instance.thetaDeg);
+    object.insert(QStringLiteral("scale"), instance.scale);
+    object.insert(QStringLiteral("score"), instance.score);
+    return object;
+}
+
 QString defaultShapeMatchReportPath()
 {
-    QString baseDir = QDir::currentPath();
-    QDir dir(baseDir);
-    dir.mkpath(QStringLiteral("shape_match/reports"));
-    return dir.filePath(QStringLiteral("shape_match/reports/latest_ui_coarse_match_report.json"));
+    return QDir(shapeMatchReportDir()).filePath(QStringLiteral("latest_ui_coarse_match_report.json"));
+}
+
+QString defaultShapeMatchV2ReportPath()
+{
+    return QDir(shapeMatchReportDir()).filePath(QStringLiteral("latest_ui_coarse_match_v2_report.json"));
 }
 
 bool saveJsonObject(const QString& path, const QJsonObject& object, QString* errorMessage)
@@ -413,6 +901,282 @@ bool saveCoarseFailureReport(const QString& message,
         *errorMessage = error;
     }
     return ok;
+}
+
+VisionTools::Matching::ShapeMatch::Pose2D expectedModelCenterPose(
+    const ShapeGroundTruthData& groundTruth,
+    const ShapeGroundTruthInstance& instance,
+    const VisionTools::Matching::ShapeMatch::TemplateModel& model)
+{
+    using namespace VisionTools::Matching::ShapeMatch;
+
+    Pose2D pose;
+    if (!groundTruth.valid || !model.isValid()) {
+        return pose;
+    }
+
+    const cv::Point2f origin0(static_cast<float>(groundTruth.trainingOrigin.x()),
+                              static_cast<float>(groundTruth.trainingOrigin.y()));
+    const cv::Point2f modelCenter0 = model.center0;
+    const cv::Point2f originToModelCenter = modelCenter0 - origin0;
+    const cv::Point2f rotated = Geometry::rotateImagePointCCW(originToModelCenter, instance.thetaDeg);
+    pose.x = instance.x + rotated.x;
+    pose.y = instance.y + rotated.y;
+    pose.angleDeg = Geometry::normalizeAngleDeg(instance.thetaDeg);
+    pose.valid = true;
+    return pose;
+}
+
+QJsonObject fullResPoseToJson(const VisionTools::Matching::ShapeMatch::FullResContourVotePose& pose)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("x"), pose.pose0.x);
+    object.insert(QStringLiteral("y"), pose.pose0.y);
+    object.insert(QStringLiteral("angleDeg"), pose.pose0.angleDeg);
+    object.insert(QStringLiteral("finalScore"), pose.finalScore);
+    object.insert(QStringLiteral("voteScore"), pose.voteScore);
+    object.insert(QStringLiteral("distanceScore"), pose.distanceScore);
+    object.insert(QStringLiteral("templateSupportRatio"), pose.templateSupportRatio);
+    object.insert(QStringLiteral("voteCount"), pose.voteCount);
+    object.insert(QStringLiteral("supportedTemplateFeatureCount"), pose.supportedTemplateFeatureCount);
+    object.insert(QStringLiteral("supportingObservedPointCount"), pose.supportingObservedPointCount);
+    object.insert(QStringLiteral("normalScore"), pose.normalScore);
+    object.insert(QStringLiteral("mirrorScore"), pose.mirrorScore);
+    object.insert(QStringLiteral("mirrorRejected"), pose.mirrorRejected);
+    object.insert(QStringLiteral("contourId"), pose.contourId);
+    object.insert(QStringLiteral("valid"), pose.valid);
+    object.insert(QStringLiteral("rejectReason"), QString::fromStdString(pose.rejectReason));
+    return object;
+}
+
+QJsonObject fullResContourToJson(const VisionTools::Matching::ShapeMatch::ContourRectangle& contour)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("contourId"), contour.contourId);
+    object.insert(QStringLiteral("centerX"), contour.rect2.center.x);
+    object.insert(QStringLiteral("centerY"), contour.rect2.center.y);
+    object.insert(QStringLiteral("angleDeg"), contour.rect2.angleDeg);
+    object.insert(QStringLiteral("length1"), contour.rect2.length1);
+    object.insert(QStringLiteral("length2"), contour.rect2.length2);
+    object.insert(QStringLiteral("area"), VisionTools::Matching::ShapeMatch::rectangle2Area(contour.rect2));
+    object.insert(QStringLiteral("bbox"), cvRectToJson(contour.bbox));
+    object.insert(QStringLiteral("arcLength"), contour.arcLength);
+    object.insert(QStringLiteral("accepted"), contour.accepted);
+    object.insert(QStringLiteral("rejectReason"), QString::fromStdString(contour.rejectReason));
+    return object;
+}
+
+QJsonObject nearestFullResPoseJson(
+    const std::vector<VisionTools::Matching::ShapeMatch::FullResContourVotePose>& poses,
+    const VisionTools::Matching::ShapeMatch::Pose2D& expectedPose)
+{
+    using namespace VisionTools::Matching::ShapeMatch;
+
+    QJsonObject object;
+    object.insert(QStringLiteral("found"), false);
+    if (!expectedPose.valid || poses.empty()) {
+        return object;
+    }
+
+    const FullResContourVotePose* nearest = nullptr;
+    double bestDistance = std::numeric_limits<double>::max();
+    for (const FullResContourVotePose& pose : poses) {
+        const double dx = pose.pose0.x - expectedPose.x;
+        const double dy = pose.pose0.y - expectedPose.y;
+        const double distance = std::hypot(dx, dy);
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            nearest = &pose;
+        }
+    }
+
+    if (!nearest) {
+        return object;
+    }
+
+    const double angleError = std::abs(Geometry::angleDiffDeg(nearest->pose0.angleDeg, expectedPose.angleDeg));
+    const double angleError180 = std::min(angleError,
+                                          std::abs(Geometry::angleDiffDeg(nearest->pose0.angleDeg,
+                                                                         Geometry::normalizeAngleDeg(expectedPose.angleDeg + 180.0))));
+    object = fullResPoseToJson(*nearest);
+    object.insert(QStringLiteral("found"), true);
+    object.insert(QStringLiteral("centerErrorPx"), bestDistance);
+    object.insert(QStringLiteral("angleErrorDeg"), angleError);
+    object.insert(QStringLiteral("angleErrorWith180SymmetryDeg"), angleError180);
+    return object;
+}
+
+QJsonObject nearestFullResContourJson(
+    const std::vector<VisionTools::Matching::ShapeMatch::ContourRectangle>& contours,
+    const VisionTools::Matching::ShapeMatch::Pose2D& expectedPose)
+{
+    using namespace VisionTools::Matching::ShapeMatch;
+
+    QJsonObject object;
+    object.insert(QStringLiteral("found"), false);
+    if (!expectedPose.valid || contours.empty()) {
+        return object;
+    }
+
+    const ContourRectangle* nearest = nullptr;
+    double bestDistance = std::numeric_limits<double>::max();
+    for (const ContourRectangle& contour : contours) {
+        const double dx = contour.rect2.center.x - expectedPose.x;
+        const double dy = contour.rect2.center.y - expectedPose.y;
+        const double distance = std::hypot(dx, dy);
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            nearest = &contour;
+        }
+    }
+
+    if (!nearest) {
+        return object;
+    }
+
+    object = fullResContourToJson(*nearest);
+    object.insert(QStringLiteral("found"), true);
+    object.insert(QStringLiteral("centerErrorPx"), bestDistance);
+    return object;
+}
+
+QJsonObject rejectedPoseReasonCountsJson(
+    const std::vector<VisionTools::Matching::ShapeMatch::FullResContourVotePose>& rejectedPoses)
+{
+    QMap<QString, int> counts;
+    for (const VisionTools::Matching::ShapeMatch::FullResContourVotePose& pose : rejectedPoses) {
+        const QString reason = QString::fromStdString(pose.rejectReason).isEmpty()
+            ? QStringLiteral("<empty>")
+            : QString::fromStdString(pose.rejectReason);
+        counts[reason] += 1;
+    }
+
+    QJsonObject object;
+    for (auto it = counts.cbegin(); it != counts.cend(); ++it) {
+        object.insert(it.key(), it.value());
+    }
+    return object;
+}
+
+QJsonObject buildGroundTruthTraceReport(
+    const ShapeGroundTruthData& groundTruth,
+    const VisionTools::Matching::ShapeMatch::TemplateModel& model,
+    const VisionTools::Matching::ShapeMatch::FullResContourVoteResult& voteResult)
+{
+    using namespace VisionTools::Matching::ShapeMatch;
+
+    QJsonObject report;
+    report.insert(QStringLiteral("enabled"), groundTruth.valid);
+    if (!groundTruth.valid) {
+        report.insert(QStringLiteral("message"), QStringLiteral("no ground truth loaded"));
+        return report;
+    }
+
+    constexpr double kAcceptedCenterThresholdPx = 40.0;
+    constexpr double kAcceptedAngleThresholdDeg = 20.0;
+    constexpr double kPoseCenterThresholdPx = 60.0;
+    constexpr double kPoseAngleThresholdDeg = 20.0;
+    constexpr double kContourCenterThresholdPx = 160.0;
+
+    QJsonObject thresholds;
+    thresholds.insert(QStringLiteral("acceptedCenterPx"), kAcceptedCenterThresholdPx);
+    thresholds.insert(QStringLiteral("acceptedAngleDeg"), kAcceptedAngleThresholdDeg);
+    thresholds.insert(QStringLiteral("poseCenterPx"), kPoseCenterThresholdPx);
+    thresholds.insert(QStringLiteral("poseAngleDeg"), kPoseAngleThresholdDeg);
+    thresholds.insert(QStringLiteral("contourCenterPx"), kContourCenterThresholdPx);
+    report.insert(QStringLiteral("thresholds"), thresholds);
+
+    const QPointF originToModelCenter(model.center0.x - groundTruth.trainingOrigin.x(),
+                                      model.center0.y - groundTruth.trainingOrigin.y());
+    report.insert(QStringLiteral("originToModelCenter0"), pointToJson(originToModelCenter));
+    report.insert(QStringLiteral("groundTruth"), shapeGroundTruthToJson(groundTruth));
+    report.insert(QStringLiteral("rejectedPoseReasonCounts"), rejectedPoseReasonCountsJson(voteResult.rejectedPoses));
+
+    QJsonArray traces;
+    int acceptedNearCount = 0;
+    int distanceRejectedNearCount = 0;
+    int supportPassedTruncatedNearCount = 0;
+    int supportFailedNearCount = 0;
+    int accumulatorOnlyNearCount = 0;
+    int contourOnlyCount = 0;
+    int missedBeforeContourCount = 0;
+    for (const ShapeGroundTruthInstance& instance : groundTruth.instances) {
+        const Pose2D expectedPose = expectedModelCenterPose(groundTruth, instance, model);
+        QJsonObject accumulatorPeak = nearestFullResPoseJson(voteResult.debug.accumulatorPeakPoses, expectedPose);
+        QJsonObject supportPassed = nearestFullResPoseJson(voteResult.debug.supportPassedHypotheses, expectedPose);
+        QJsonObject distanceScored = nearestFullResPoseJson(voteResult.debug.distanceScoredHypotheses, expectedPose);
+        QJsonObject accepted = nearestFullResPoseJson(voteResult.poses, expectedPose);
+        QJsonObject rejected = nearestFullResPoseJson(voteResult.rejectedPoses, expectedPose);
+        QJsonObject contour = nearestFullResContourJson(voteResult.contourRectangles, expectedPose);
+
+        auto poseNear = [&](const QJsonObject& pose, double centerThresholdPx) {
+            if (!pose.value(QStringLiteral("found")).toBool()) {
+                return false;
+            }
+            const double centerError = pose.value(QStringLiteral("centerErrorPx")).toDouble(std::numeric_limits<double>::max());
+            const double angleError = pose.value(QStringLiteral("angleErrorWith180SymmetryDeg")).toDouble(std::numeric_limits<double>::max());
+            return centerError <= centerThresholdPx && angleError <= kPoseAngleThresholdDeg;
+        };
+
+        const double acceptedCenterError = accepted.value(QStringLiteral("centerErrorPx")).toDouble(std::numeric_limits<double>::max());
+        const double acceptedAngleError = accepted.value(QStringLiteral("angleErrorWith180SymmetryDeg")).toDouble(std::numeric_limits<double>::max());
+        const double contourCenterError = contour.value(QStringLiteral("centerErrorPx")).toDouble(std::numeric_limits<double>::max());
+
+        QString stage = QStringLiteral("missed_before_contour_rect_filter");
+        if (accepted.value(QStringLiteral("found")).toBool()
+            && acceptedCenterError <= kAcceptedCenterThresholdPx
+            && acceptedAngleError <= kAcceptedAngleThresholdDeg) {
+            stage = QStringLiteral("accepted_pose_near_gt");
+            ++acceptedNearCount;
+        } else if (poseNear(distanceScored, kPoseCenterThresholdPx)) {
+            stage = QStringLiteral("distance_scored_pose_near_gt_but_rejected");
+            ++distanceRejectedNearCount;
+        } else if (poseNear(supportPassed, kPoseCenterThresholdPx)) {
+            stage = QStringLiteral("support_passed_pose_near_gt_but_top50_truncated");
+            ++supportPassedTruncatedNearCount;
+        } else if (poseNear(rejected, kPoseCenterThresholdPx) && rejected.value(QStringLiteral("rejectReason")).toString() == QStringLiteral("insufficient support")) {
+            stage = QStringLiteral("accumulator_peak_near_gt_but_support_failed");
+            ++supportFailedNearCount;
+        } else if (poseNear(accumulatorPeak, kPoseCenterThresholdPx)) {
+            stage = QStringLiteral("accumulator_peak_near_gt_but_support_failed");
+            ++supportFailedNearCount;
+        } else if (accumulatorPeak.value(QStringLiteral("found")).toBool()
+                   && accumulatorPeak.value(QStringLiteral("centerErrorPx")).toDouble(std::numeric_limits<double>::max()) <= kContourCenterThresholdPx) {
+            stage = QStringLiteral("accumulator_peak_near_contour_but_pose_inaccurate");
+            ++accumulatorOnlyNearCount;
+        } else if (contour.value(QStringLiteral("found")).toBool()
+                   && contourCenterError <= kContourCenterThresholdPx) {
+            stage = QStringLiteral("contour_near_gt_but_no_accumulator_peak");
+            ++contourOnlyCount;
+        } else {
+            ++missedBeforeContourCount;
+        }
+
+        QJsonObject item;
+        item.insert(QStringLiteral("gt"), groundTruthInstanceToJson(instance));
+        item.insert(QStringLiteral("expectedModelCenterPose0"), poseToJson(expectedPose));
+        item.insert(QStringLiteral("nearestAccumulatorPeakPose"), accumulatorPeak);
+        item.insert(QStringLiteral("nearestSupportPassedHypothesis"), supportPassed);
+        item.insert(QStringLiteral("nearestDistanceScoredHypothesis"), distanceScored);
+        item.insert(QStringLiteral("nearestAcceptedPose"), accepted);
+        item.insert(QStringLiteral("nearestRejectedPose"), rejected);
+        item.insert(QStringLiteral("nearestContourRectangle"), contour);
+        item.insert(QStringLiteral("stage"), stage);
+        traces.append(item);
+    }
+
+    QJsonObject summary;
+    summary.insert(QStringLiteral("instanceCount"), static_cast<int>(groundTruth.instances.size()));
+    summary.insert(QStringLiteral("acceptedNearCount"), acceptedNearCount);
+    summary.insert(QStringLiteral("distanceRejectedNearCount"), distanceRejectedNearCount);
+    summary.insert(QStringLiteral("supportPassedTruncatedNearCount"), supportPassedTruncatedNearCount);
+    summary.insert(QStringLiteral("supportFailedNearCount"), supportFailedNearCount);
+    summary.insert(QStringLiteral("accumulatorOnlyNearCount"), accumulatorOnlyNearCount);
+    summary.insert(QStringLiteral("contourOnlyCount"), contourOnlyCount);
+    summary.insert(QStringLiteral("missedBeforeContourCount"), missedBeforeContourCount);
+    report.insert(QStringLiteral("summary"), summary);
+    report.insert(QStringLiteral("instances"), traces);
+    return report;
 }
 
 VisionTools::EdgePolarity edgePolarityFromIndex(int index)
@@ -754,6 +1518,7 @@ void IntegratedDemoController::resetImage()
     m_imageKind = DemoImageKind::CircleSynthetic;
     m_shapeTemplateModel.clear();
     m_shapeTemplateRoi = QRect();
+    m_shapeGroundTruth.clear();
     m_shapeMatchDiagnostics.clear();
     if (m_display) {
         m_display->setKeepViewTransformOnNewImage(false);
@@ -824,6 +1589,11 @@ bool IntegratedDemoController::loadImage(const QString& pathOrUrl)
 
     m_image = image;
     m_imageKind = DemoImageKind::External;
+    const bool keepLoadedGroundTruth = m_shapeGroundTruth.valid
+        && QFileInfo(m_shapeGroundTruth.imagePath).fileName().compare(QFileInfo(path).fileName(), Qt::CaseInsensitive) == 0;
+    if (!keepLoadedGroundTruth) {
+        m_shapeGroundTruth.clear();
+    }
     m_shapeTemplateModel.clear();
     m_shapeTemplateRoi = QRect();
     m_shapeMatchDiagnostics.clear();
@@ -837,6 +1607,16 @@ bool IntegratedDemoController::loadImage(const QString& pathOrUrl)
         m_display->fitToWindow();
         m_display->clearAllToolGraphics();
         m_display->resetModelRoi();
+        if (m_shapeGroundTruth.valid) {
+            const QRect roi = normalizedImageRect(m_shapeGroundTruth.trainingRoi.x(),
+                                                  m_shapeGroundTruth.trainingRoi.y(),
+                                                  m_shapeGroundTruth.trainingRoi.width(),
+                                                  m_shapeGroundTruth.trainingRoi.height(),
+                                                  m_image.size());
+            if (roi.width() >= 16 && roi.height() >= 16) {
+                m_display->setModelRoi(QRectF(roi));
+            }
+        }
         m_display->setModelRoiVisible(true);
         m_display->setModelRoiEditable(true);
     }
@@ -2060,6 +2840,92 @@ bool IntegratedDemoController::buildShapeTemplateFromCurrentImageWithParams(doub
     return result.ok;
 }
 
+bool IntegratedDemoController::loadShapeGroundTruth(const QString& pathOrUrl)
+{
+    const QString path = localFilePath(pathOrUrl);
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        setStatus(QStringLiteral("Load ground truth failed: %1").arg(file.errorString()));
+        return false;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError) {
+        setStatus(QStringLiteral("Load ground truth failed: JSON parse error at %1: %2")
+                      .arg(parseError.offset)
+                      .arg(parseError.errorString()));
+        return false;
+    }
+
+    ShapeGroundTruthData groundTruth;
+    QString error;
+    if (!parseShapeGroundTruthDocument(document, path, &groundTruth, &error)) {
+        setStatus(QStringLiteral("Load ground truth failed: %1").arg(error));
+        return false;
+    }
+
+    if (m_image.isNull()) {
+        m_shapeGroundTruth = std::move(groundTruth);
+        setStatus(QStringLiteral("Ground truth loaded: %1 instances. Load the matching image before setting ROI.")
+                      .arg(static_cast<int>(m_shapeGroundTruth.instances.size())));
+        return true;
+    }
+
+    const QRect roi = normalizedImageRect(groundTruth.trainingRoi.x(),
+                                          groundTruth.trainingRoi.y(),
+                                          groundTruth.trainingRoi.width(),
+                                          groundTruth.trainingRoi.height(),
+                                          m_image.size());
+    if (roi.width() < 16 || roi.height() < 16) {
+        setStatus(QStringLiteral("Load ground truth failed: training ROI is outside image or too small"));
+        return false;
+    }
+
+    m_shapeGroundTruth = std::move(groundTruth);
+    if (m_display) {
+        m_display->setModelRoi(QRectF(roi));
+        m_display->setModelRoiVisible(true);
+        m_display->setModelRoiEditable(true);
+        m_display->clearToolGraphics(QString::fromLatin1(shapeMatchToolId));
+        m_display->addToolRect(QString::fromLatin1(shapeMatchToolId),
+                               QStringLiteral("ground_truth_training_roi"),
+                               roi.x(),
+                               roi.y(),
+                               roi.width(),
+                               roi.height(),
+                               255,
+                               220,
+                               40);
+        int markerIndex = 0;
+        for (const ShapeGroundTruthInstance& instance : m_shapeGroundTruth.instances) {
+            m_display->addToolPointMarker(QString::fromLatin1(shapeMatchToolId),
+                                          QStringLiteral("ground_truth_origin_%1").arg(markerIndex),
+                                          instance.x,
+                                          instance.y,
+                                          80,
+                                          180,
+                                          255,
+                                          8.0);
+            ++markerIndex;
+        }
+    }
+
+    m_shapeMatchDiagnostics = QStringLiteral("Ground Truth\nfile=%1\nimage=%2\ninstances=%3\ntrainingRoi=(%4,%5,%6,%7)\norigin=(%8,%9)")
+                                  .arg(path)
+                                  .arg(m_shapeGroundTruth.imagePath)
+                                  .arg(static_cast<int>(m_shapeGroundTruth.instances.size()))
+                                  .arg(roi.x())
+                                  .arg(roi.y())
+                                  .arg(roi.width())
+                                  .arg(roi.height())
+                                  .arg(m_shapeGroundTruth.trainingOrigin.x(), 0, 'f', 3)
+                                  .arg(m_shapeGroundTruth.trainingOrigin.y(), 0, 'f', 3);
+    setStatus(QStringLiteral("Ground truth loaded: %1 instances, ROI set from training.roi")
+                  .arg(static_cast<int>(m_shapeGroundTruth.instances.size())));
+    return true;
+}
+
 QVariantMap IntegratedDemoController::runCoarseShapeMatch()
 {
     return runCoarseShapeMatchWithParams(QVariantMap());
@@ -2123,6 +2989,495 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     }
     ShapeMatchParams params = uiShapeMatchParams(uiParams);
 
+    PyramidShapeMatchOptions pyramidOptions;
+    pyramidOptions.maxResults = intParam(uiParams, QStringLiteral("maxResults"), 32);
+    pyramidOptions.maxTemplatePoints = intParam(uiParams, QStringLiteral("maxTemplatePoints"), 128);
+    pyramidOptions.maxLevel3PeaksPerContour = intParam(uiParams, QStringLiteral("topK"), 4);
+    pyramidOptions.minLevel3RectangleAreaRatio = doubleParam(uiParams, QStringLiteral("minAreaRatio"), 0.8);
+    pyramidOptions.minScore = doubleParam(uiParams, QStringLiteral("minScore"), 0.20);
+    pyramidOptions.level3AngleStepDeg = doubleParam(uiParams, QStringLiteral("level3AngleStepDeg"), 10.0);
+    pyramidOptions.level2AngleStepDeg = doubleParam(uiParams, QStringLiteral("level2AngleStepDeg"), 5.0);
+    pyramidOptions.level1AngleStepDeg = doubleParam(uiParams, QStringLiteral("level1AngleStepDeg"), 2.0);
+    pyramidOptions.level0AngleStepDeg = doubleParam(uiParams, QStringLiteral("level0AngleStepDeg"), 1.0);
+    pyramidOptions.normalize();
+
+    QElapsedTimer pyramidTimer;
+    pyramidTimer.start();
+    const PyramidShapeMatchResult pyramidResult =
+        PyramidShapeMatcher(params).match(m_shapeTemplateModel, gray0, pyramidOptions);
+    const qint64 pyramidElapsedMs = pyramidTimer.elapsed();
+
+    QStringList pyramidLines;
+    pyramidLines << QStringLiteral("PyramidShapeMatcher V1");
+    pyramidLines << QStringLiteral("ok=%1").arg(pyramidResult.ok ? QStringLiteral("true") : QStringLiteral("false"));
+    pyramidLines << QStringLiteral("message=%1").arg(QString::fromStdString(pyramidResult.message));
+    pyramidLines << QStringLiteral("pyramidLevels=4 orientationBins=%1").arg(pyramidOptions.orientationBinCount);
+    pyramidLines << QStringLiteral("level3 contours=%1 acceptedRects=%2 peaks=%3")
+                    .arg(pyramidResult.profile.level3ContourCount)
+                    .arg(pyramidResult.profile.level3AcceptedRectCount)
+                    .arg(pyramidResult.profile.level3PeakCount);
+    pyramidLines << QStringLiteral("finalPoses=%1 elapsedMs=%2 moduleElapsedMs=%3")
+                    .arg(pyramidResult.profile.finalPoseCount)
+                    .arg(pyramidElapsedMs)
+                    .arg(pyramidResult.profile.elapsedMs, 0, 'f', 2);
+    pyramidLines << QStringLiteral("uniqueCenters=%1 beforeNms=%2 suppressed=%3 effectiveTemplatePoints=%4")
+                    .arg(pyramidResult.profile.uniqueCenterCount)
+                    .arg(pyramidResult.profile.finalPoseCountBeforeNms)
+                    .arg(pyramidResult.profile.finalNmsSuppressedCount)
+                    .arg(pyramidResult.profile.effectiveTemplatePointCount);
+    pyramidLines << QStringLiteral("angleSteps=[%1,%2,%3,%4] minAreaRatio=%5 minScore=%6 topK=%7")
+                    .arg(pyramidOptions.level3AngleStepDeg, 0, 'f', 1)
+                    .arg(pyramidOptions.level2AngleStepDeg, 0, 'f', 1)
+                    .arg(pyramidOptions.level1AngleStepDeg, 0, 'f', 1)
+                    .arg(pyramidOptions.level0AngleStepDeg, 0, 'f', 1)
+                    .arg(pyramidOptions.minLevel3RectangleAreaRatio, 0, 'f', 2)
+                    .arg(pyramidOptions.minScore, 0, 'f', 2)
+                    .arg(pyramidOptions.maxLevel3PeaksPerContour);
+    pyramidLines << QStringLiteral("phase5To8=skipped lm=skipped");
+    m_shapeMatchDiagnostics = pyramidLines.join(QLatin1Char('\n'));
+
+    if (m_display) {
+        m_display->clearToolGraphics(QString::fromLatin1(shapeMatchToolId));
+        int poseIndex = 0;
+        for (const PyramidShapeMatchPose& pose : pyramidResult.poses) {
+            const std::vector<cv::Point2f> corners = rectangle2Corners(pose.rectangle0);
+            for (int edgeIndex = 0; edgeIndex < static_cast<int>(corners.size()); ++edgeIndex) {
+                const cv::Point2f& a = corners[static_cast<size_t>(edgeIndex)];
+                const cv::Point2f& b = corners[static_cast<size_t>((edgeIndex + 1) % corners.size())];
+                m_display->addToolLine(QString::fromLatin1(shapeMatchToolId),
+                                       QStringLiteral("pyramid_match_%1_edge_%2").arg(poseIndex).arg(edgeIndex),
+                                       a.x,
+                                       a.y,
+                                       b.x,
+                                       b.y,
+                                       40,
+                                       255,
+                                       120);
+            }
+            m_display->addToolPointMarker(QString::fromLatin1(shapeMatchToolId),
+                                          QStringLiteral("pyramid_match_%1_center").arg(poseIndex),
+                                          pose.pose0.x,
+                                          pose.pose0.y,
+                                          255,
+                                          40,
+                                          40,
+                                          12.0);
+            m_display->addToolStatusText(QString::fromLatin1(shapeMatchToolId),
+                                         pose.pose0.x + 8.0,
+                                         pose.pose0.y - 8.0,
+                                         QStringLiteral("S=%1 A=%2")
+                                             .arg(pose.score, 0, 'f', 2)
+                                             .arg(pose.pose0.angleDeg, 0, 'f', 1),
+                                         true);
+            ++poseIndex;
+        }
+        m_display->addToolStatusText(QString::fromLatin1(shapeMatchToolId),
+                                     12.0,
+                                     24.0,
+                                     m_shapeMatchDiagnostics,
+                                     pyramidResult.ok);
+    }
+
+    QJsonObject pyramidReport;
+    pyramidReport.insert(QStringLiteral("type"), QStringLiteral("ShapeMatchUiCoarseRunReport"));
+    pyramidReport.insert(QStringLiteral("version"), 2);
+    pyramidReport.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    pyramidReport.insert(QStringLiteral("ok"), pyramidResult.ok);
+    pyramidReport.insert(QStringLiteral("algorithm"), QStringLiteral("PyramidShapeMatcherV1"));
+    pyramidReport.insert(QStringLiteral("message"), QString::fromStdString(pyramidResult.message));
+    pyramidReport.insert(QStringLiteral("imageWidth"), m_image.width());
+    pyramidReport.insert(QStringLiteral("imageHeight"), m_image.height());
+    pyramidReport.insert(QStringLiteral("templateRoi0"), rectToJson(m_shapeTemplateRoi));
+    pyramidReport.insert(QStringLiteral("templatePointCount"), m_shapeTemplateModel.pointCount());
+    pyramidReport.insert(QStringLiteral("templateBBox0"), cvRectToJson(m_shapeTemplateModel.bbox0));
+    pyramidReport.insert(QStringLiteral("templateRectangle2Area"), rectangle2Area(m_shapeTemplateModel.rectangle2));
+
+    QJsonObject reportParams;
+    reportParams.insert(QStringLiteral("pyramidLevels"), 4);
+    reportParams.insert(QStringLiteral("orientationBinCount"), pyramidOptions.orientationBinCount);
+    reportParams.insert(QStringLiteral("maxTemplatePoints"), pyramidOptions.maxTemplatePoints);
+    reportParams.insert(QStringLiteral("maxLevel3Contours"), pyramidOptions.maxLevel3Contours);
+    reportParams.insert(QStringLiteral("maxLevel3PeaksPerContour"), pyramidOptions.maxLevel3PeaksPerContour);
+    reportParams.insert(QStringLiteral("maxTrackedPeaksPerLevel"), pyramidOptions.maxTrackedPeaksPerLevel);
+    reportParams.insert(QStringLiteral("maxResults"), pyramidOptions.maxResults);
+    reportParams.insert(QStringLiteral("adaptiveTemplatePointMin"), pyramidOptions.adaptiveTemplatePointMin);
+    reportParams.insert(QStringLiteral("adaptiveTemplatePointMid"), pyramidOptions.adaptiveTemplatePointMid);
+    reportParams.insert(QStringLiteral("minLevel3RectangleAreaRatio"), pyramidOptions.minLevel3RectangleAreaRatio);
+    reportParams.insert(QStringLiteral("level3FastRejectAreaRatio"), pyramidOptions.level3FastRejectAreaRatio);
+    reportParams.insert(QStringLiteral("level3AngleStepDeg"), pyramidOptions.level3AngleStepDeg);
+    reportParams.insert(QStringLiteral("level2AngleStepDeg"), pyramidOptions.level2AngleStepDeg);
+    reportParams.insert(QStringLiteral("level1AngleStepDeg"), pyramidOptions.level1AngleStepDeg);
+    reportParams.insert(QStringLiteral("level0AngleStepDeg"), pyramidOptions.level0AngleStepDeg);
+    reportParams.insert(QStringLiteral("minScore"), pyramidOptions.minScore);
+    reportParams.insert(QStringLiteral("level3PositionStep"), pyramidOptions.level3PositionStep);
+    reportParams.insert(QStringLiteral("refineRadius"), pyramidOptions.refineRadius);
+    reportParams.insert(QStringLiteral("responseSpreadRadius"), pyramidOptions.responseSpreadRadius);
+    reportParams.insert(QStringLiteral("nmsCenterRatio"), pyramidOptions.nmsCenterRatio);
+    reportParams.insert(QStringLiteral("nmsAngleDeg"), pyramidOptions.nmsAngleDeg);
+    reportParams.insert(QStringLiteral("finalNmsIgnoreAngle"), pyramidOptions.finalNmsIgnoreAngle);
+    reportParams.insert(QStringLiteral("mergeOppositeAngles"), pyramidOptions.mergeOppositeAngles);
+    reportParams.insert(QStringLiteral("cannyLow"), params.contourCoarse.cannyLow);
+    reportParams.insert(QStringLiteral("cannyHigh"), params.contourCoarse.cannyHigh);
+    reportParams.insert(QStringLiteral("gaussianSigma"), params.contourCoarse.gaussianSigma);
+    pyramidReport.insert(QStringLiteral("effectiveParams"), reportParams);
+
+    QJsonObject reportProfile;
+    reportProfile.insert(QStringLiteral("pyramidLevelCount"), pyramidResult.profile.pyramidLevelCount);
+    reportProfile.insert(QStringLiteral("level3ContourCount"), pyramidResult.profile.level3ContourCount);
+    reportProfile.insert(QStringLiteral("level3SmallContourRejectCount"), pyramidResult.profile.level3SmallContourRejectCount);
+    reportProfile.insert(QStringLiteral("level3FastRejectCount"), pyramidResult.profile.level3FastRejectCount);
+    reportProfile.insert(QStringLiteral("level3AreaRejectCount"), pyramidResult.profile.level3AreaRejectCount);
+    reportProfile.insert(QStringLiteral("level3AcceptedRectCount"), pyramidResult.profile.level3AcceptedRectCount);
+    reportProfile.insert(QStringLiteral("level3PeakCount"), pyramidResult.profile.level3PeakCount);
+    reportProfile.insert(QStringLiteral("level3PeakCountAfterLimit"), pyramidResult.profile.level3PeakCountAfterLimit);
+    reportProfile.insert(QStringLiteral("level2PeakCount"), pyramidResult.profile.level2PeakCount);
+    reportProfile.insert(QStringLiteral("level1PeakCount"), pyramidResult.profile.level1PeakCount);
+    reportProfile.insert(QStringLiteral("level0PeakCount"), pyramidResult.profile.level0PeakCount);
+    reportProfile.insert(QStringLiteral("finalPoseCount"), pyramidResult.profile.finalPoseCount);
+    reportProfile.insert(QStringLiteral("finalPoseCountBeforeNms"), pyramidResult.profile.finalPoseCountBeforeNms);
+    reportProfile.insert(QStringLiteral("finalNmsSuppressedCount"), pyramidResult.profile.finalNmsSuppressedCount);
+    reportProfile.insert(QStringLiteral("uniqueCenterCount"), pyramidResult.profile.uniqueCenterCount);
+    reportProfile.insert(QStringLiteral("effectiveTemplatePointCount"), pyramidResult.profile.effectiveTemplatePointCount);
+    reportProfile.insert(QStringLiteral("elapsedMs"), pyramidResult.profile.elapsedMs);
+    reportProfile.insert(QStringLiteral("controllerElapsedMs"), static_cast<double>(pyramidElapsedMs));
+    QJsonObject stageTimings;
+    stageTimings.insert(QStringLiteral("pyramidBuildMs"), pyramidResult.profile.pyramidBuildMs);
+    stageTimings.insert(QStringLiteral("levelDataMs"), pyramidResult.profile.levelDataMs);
+    stageTimings.insert(QStringLiteral("templateSelectMs"), pyramidResult.profile.templateSelectMs);
+    stageTimings.insert(QStringLiteral("templateCacheMs"), pyramidResult.profile.templateCacheMs);
+    stageTimings.insert(QStringLiteral("level3ContourMs"), pyramidResult.profile.level3ContourMs);
+    stageTimings.insert(QStringLiteral("level3SearchMs"), pyramidResult.profile.level3SearchMs);
+    stageTimings.insert(QStringLiteral("refineLevel2Ms"), pyramidResult.profile.refineLevel2Ms);
+    stageTimings.insert(QStringLiteral("refineLevel1Ms"), pyramidResult.profile.refineLevel1Ms);
+    stageTimings.insert(QStringLiteral("refineLevel0Ms"), pyramidResult.profile.refineLevel0Ms);
+    stageTimings.insert(QStringLiteral("finalNmsMs"), pyramidResult.profile.finalNmsMs);
+    reportProfile.insert(QStringLiteral("stageTimings"), stageTimings);
+    pyramidReport.insert(QStringLiteral("profile"), reportProfile);
+
+    QJsonArray reportPoses;
+    int reportPoseIndex = 0;
+    for (const PyramidShapeMatchPose& pose : pyramidResult.poses) {
+        QJsonObject poseObject;
+        poseObject.insert(QStringLiteral("rank"), reportPoseIndex + 1);
+        poseObject.insert(QStringLiteral("x"), pose.pose0.x);
+        poseObject.insert(QStringLiteral("y"), pose.pose0.y);
+        poseObject.insert(QStringLiteral("angleDeg"), pose.pose0.angleDeg);
+        poseObject.insert(QStringLiteral("score"), pose.score);
+        poseObject.insert(QStringLiteral("sourceContourId"), pose.sourceContourId);
+        poseObject.insert(QStringLiteral("roi0"), cvRectToJson(pose.roi0));
+        poseObject.insert(QStringLiteral("rectangle2Area0"), rectangle2Area(pose.rectangle0));
+        QJsonArray cornersArray;
+        for (const cv::Point2f& corner : rectangle2Corners(pose.rectangle0)) {
+            cornersArray.append(pointToJson(QPointF(corner.x, corner.y)));
+        }
+        poseObject.insert(QStringLiteral("rectangleCorners0"), cornersArray);
+        reportPoses.append(poseObject);
+        ++reportPoseIndex;
+    }
+    pyramidReport.insert(QStringLiteral("poses"), reportPoses);
+
+    QString pyramidReportError;
+    const QString pyramidReportPath = defaultShapeMatchReportPath();
+    const bool pyramidReportSaved = saveJsonObject(pyramidReportPath, pyramidReport, &pyramidReportError);
+
+    output.insert(QStringLiteral("ok"), pyramidResult.ok);
+    output.insert(QStringLiteral("message"), m_shapeMatchDiagnostics);
+    output.insert(QStringLiteral("algorithm"), QStringLiteral("PyramidShapeMatcherV1"));
+    output.insert(QStringLiteral("poses"), pyramidResult.profile.finalPoseCount);
+    output.insert(QStringLiteral("level3Contours"), pyramidResult.profile.level3ContourCount);
+    output.insert(QStringLiteral("level3AcceptedRects"), pyramidResult.profile.level3AcceptedRectCount);
+    output.insert(QStringLiteral("level3Peaks"), pyramidResult.profile.level3PeakCount);
+    output.insert(QStringLiteral("elapsedMs"), static_cast<double>(pyramidElapsedMs));
+    output.insert(QStringLiteral("reportSaved"), pyramidReportSaved);
+    output.insert(QStringLiteral("reportPath"), pyramidReportPath);
+    if (!pyramidReportSaved) {
+        output.insert(QStringLiteral("reportError"), pyramidReportError);
+    }
+    if (!pyramidResult.poses.empty()) {
+        const PyramidShapeMatchPose& best = pyramidResult.poses.front();
+        output.insert(QStringLiteral("bestX"), best.pose0.x);
+        output.insert(QStringLiteral("bestY"), best.pose0.y);
+        output.insert(QStringLiteral("bestAngleDeg"), best.pose0.angleDeg);
+        output.insert(QStringLiteral("bestScore"), best.score);
+    }
+    setStatus(pyramidResult.ok ? QStringLiteral("Pyramid shape match V1 OK: %1 poses")
+                                     .arg(pyramidResult.profile.finalPoseCount)
+                               : QStringLiteral("Pyramid shape match V1 failed: %1")
+                                     .arg(QString::fromStdString(pyramidResult.message)));
+    return output;
+
+    FullResContourVoteOptions voteOptions;
+    voteOptions.enableDebug = true;
+    voteOptions.cannyLow = params.contourCoarse.cannyLow;
+    voteOptions.cannyHigh = params.contourCoarse.cannyHigh;
+    voteOptions.gaussianSigma = params.contourCoarse.gaussianSigma;
+    voteOptions.minAreaRatio = 0.80;
+    voteOptions.enableSideLengthFilter = true;
+    voteOptions.enableDirectionalDistanceScoring = true;
+    voteOptions.enableMirrorRejection = false;
+
+    QElapsedTimer fullResCoarseTimer;
+    fullResCoarseTimer.start();
+    const FullResContourVoteResult voteResult =
+        FullResContourRTableVoter(params).match(m_shapeTemplateModel, gray0, voteOptions);
+    const qint64 fullResCoarseElapsedMs = fullResCoarseTimer.elapsed();
+
+    QStringList fullResLines;
+    fullResLines << QStringLiteral("DirectDirectionDistanceField Level2 -> Level0 pose");
+    fullResLines << QStringLiteral("ok=%1").arg(voteResult.ok ? QStringLiteral("true") : QStringLiteral("false"));
+    fullResLines << QStringLiteral("message=%1").arg(QString::fromStdString(voteResult.message));
+    fullResLines << QStringLiteral("contourRectangles=%1 poses=%2 rejectedPoses=%3")
+                 .arg(static_cast<int>(voteResult.contourRectangles.size()))
+                 .arg(static_cast<int>(voteResult.poses.size()))
+                 .arg(static_cast<int>(voteResult.rejectedPoses.size()));
+    fullResLines << QStringLiteral("elapsedMs=%1 moduleElapsedMs=%2")
+                 .arg(fullResCoarseElapsedMs)
+                 .arg(voteResult.elapsedMs, 0, 'f', 2);
+    fullResLines << QStringLiteral("timings preprocess=%1 contour=%2 sampling=%3 voting=%4 support=%5 distance=%6 mirror=%7 nms=%8")
+                     .arg(voteResult.profile.preprocessMs, 0, 'f', 2)
+                     .arg(voteResult.profile.findContoursAndRectFilterMs, 0, 'f', 2)
+                     .arg(voteResult.profile.samplingMs, 0, 'f', 2)
+                     .arg(voteResult.profile.votingMs, 0, 'f', 2)
+                     .arg(voteResult.profile.supportRefinementMs, 0, 'f', 2)
+                     .arg(voteResult.profile.distanceScoringMs, 0, 'f', 2)
+                     .arg(voteResult.profile.mirrorRejectionMs, 0, 'f', 2)
+                     .arg(voteResult.profile.nmsMs, 0, 'f', 2);
+    fullResLines << QStringLiteral("counts rawContours=%1 acceptedContours=%2 sampledPoints=%3 templateFeatures=%4 hypotheses=%5 scored=%6")
+                     .arg(voteResult.profile.rawContourCount)
+                     .arg(voteResult.profile.acceptedContourCount)
+                     .arg(voteResult.profile.sampledPointCount)
+                     .arg(voteResult.profile.templateFeatureCount)
+                     .arg(voteResult.profile.rawHypothesisCount)
+                     .arg(voteResult.profile.distanceScoredHypothesisCount);
+    fullResLines << QStringLiteral("canny=[%1,%2] sigma=%3")
+                 .arg(voteOptions.cannyLow, 0, 'f', 1)
+                 .arg(voteOptions.cannyHigh, 0, 'f', 1)
+                 .arg(voteOptions.gaussianSigma, 0, 'f', 2);
+    fullResLines << QStringLiteral("processingLevel=2 poseCoordinateLevel=0");
+    fullResLines << QStringLiteral("phase5To8=skipped");
+    const QJsonObject groundTruthTrace =
+        buildGroundTruthTraceReport(m_shapeGroundTruth, m_shapeTemplateModel, voteResult);
+    if (m_shapeGroundTruth.valid) {
+        const QJsonObject traceSummary = groundTruthTrace.value(QStringLiteral("summary")).toObject();
+        fullResLines << QStringLiteral("gt instances=%1 accepted=%2 distanceRejected=%3 top50Truncated=%4 supportFailed=%5 accumulatorOnly=%6 contourOnly=%7 missedBeforeContour=%8")
+                         .arg(traceSummary.value(QStringLiteral("instanceCount")).toInt())
+                         .arg(traceSummary.value(QStringLiteral("acceptedNearCount")).toInt())
+                         .arg(traceSummary.value(QStringLiteral("distanceRejectedNearCount")).toInt())
+                         .arg(traceSummary.value(QStringLiteral("supportPassedTruncatedNearCount")).toInt())
+                         .arg(traceSummary.value(QStringLiteral("supportFailedNearCount")).toInt())
+                         .arg(traceSummary.value(QStringLiteral("accumulatorOnlyNearCount")).toInt())
+                         .arg(traceSummary.value(QStringLiteral("contourOnlyCount")).toInt())
+                         .arg(traceSummary.value(QStringLiteral("missedBeforeContourCount")).toInt());
+    } else {
+        fullResLines << QStringLiteral("gt=not loaded");
+    }
+    m_shapeMatchDiagnostics = fullResLines.join(QLatin1Char('\n'));
+
+    if (m_display) {
+        m_display->clearToolGraphics(QString::fromLatin1(shapeMatchToolId));
+        int rectangleIndex = 0;
+        for (const ContourRectangle& rectangle : voteResult.contourRectangles) {
+            const std::vector<cv::Point2f> corners = rectangle2Corners(rectangle.rect2);
+            if (corners.size() == 4) {
+                for (int edgeIndex = 0; edgeIndex < 4; ++edgeIndex) {
+                    const cv::Point2f& a = corners[static_cast<size_t>(edgeIndex)];
+                    const cv::Point2f& b = corners[static_cast<size_t>((edgeIndex + 1) % 4)];
+                    m_display->addToolLine(QString::fromLatin1(shapeMatchToolId),
+                                           QStringLiteral("fullres_rectangle_%1_edge_%2").arg(rectangleIndex).arg(edgeIndex),
+                                           a.x,
+                                           a.y,
+                                           b.x,
+                                           b.y,
+                                           40,
+                                           220,
+                                           120);
+                }
+            }
+            ++rectangleIndex;
+        }
+        int poseIndex = 0;
+        for (const FullResContourVotePose& pose : voteResult.poses) {
+            const double angleRad = pose.pose0.angleDeg * CV_PI / 180.0;
+            const double axisLen = std::max(12.0, rectangle2ShortSide(m_shapeTemplateModel.rectangle2) * 0.5);
+            const double x2 = pose.pose0.x + std::cos(angleRad) * axisLen;
+            const double y2 = pose.pose0.y - std::sin(angleRad) * axisLen;
+            m_display->addToolPointMarker(QString::fromLatin1(shapeMatchToolId),
+                                          QStringLiteral("fullres_pose_%1_center").arg(poseIndex),
+                                          pose.pose0.x,
+                                          pose.pose0.y,
+                                          255,
+                                          40,
+                                          40,
+                                          14.0);
+            m_display->addToolLine(QString::fromLatin1(shapeMatchToolId),
+                                   QStringLiteral("fullres_pose_%1_axis").arg(poseIndex),
+                                   pose.pose0.x,
+                                   pose.pose0.y,
+                                   x2,
+                                   y2,
+                                   255,
+                                   40,
+                                   40);
+            m_display->addToolStatusText(QString::fromLatin1(shapeMatchToolId),
+                                         pose.pose0.x + 8.0,
+                                         pose.pose0.y - 8.0,
+                                         QStringLiteral("S=%1 A=%2")
+                                             .arg(pose.finalScore, 0, 'f', 2)
+                                             .arg(pose.pose0.angleDeg, 0, 'f', 1),
+                                         true);
+            ++poseIndex;
+        }
+        m_display->addToolStatusText(QString::fromLatin1(shapeMatchToolId),
+                                     12.0,
+                                     24.0,
+                                     m_shapeMatchDiagnostics,
+                                     voteResult.ok);
+    }
+
+    setStatus(voteResult.ok ? QStringLiteral("Full-res direction distance search OK")
+                            : QStringLiteral("Full-res direction distance search failed"));
+    output.insert(QStringLiteral("ok"), voteResult.ok);
+    output.insert(QStringLiteral("message"), m_shapeMatchDiagnostics);
+    output.insert(QStringLiteral("algorithm"), QStringLiteral("DirectDirectionDistanceField"));
+    output.insert(QStringLiteral("contourRectangles"), static_cast<int>(voteResult.contourRectangles.size()));
+    output.insert(QStringLiteral("poses"), static_cast<int>(voteResult.poses.size()));
+    output.insert(QStringLiteral("rejectedPoses"), static_cast<int>(voteResult.rejectedPoses.size()));
+    output.insert(QStringLiteral("elapsedMs"), static_cast<double>(fullResCoarseElapsedMs));
+    QJsonObject fullResTimings;
+    fullResTimings.insert(QStringLiteral("preprocessMs"), voteResult.profile.preprocessMs);
+    fullResTimings.insert(QStringLiteral("templateModelMs"), voteResult.profile.templateModelMs);
+    fullResTimings.insert(QStringLiteral("findContoursAndRectFilterMs"), voteResult.profile.findContoursAndRectFilterMs);
+    fullResTimings.insert(QStringLiteral("samplingMs"), voteResult.profile.samplingMs);
+    fullResTimings.insert(QStringLiteral("votingMs"), voteResult.profile.votingMs);
+    fullResTimings.insert(QStringLiteral("supportRefinementMs"), voteResult.profile.supportRefinementMs);
+    fullResTimings.insert(QStringLiteral("distanceScoringMs"), voteResult.profile.distanceScoringMs);
+    fullResTimings.insert(QStringLiteral("mirrorRejectionMs"), voteResult.profile.mirrorRejectionMs);
+    fullResTimings.insert(QStringLiteral("nmsMs"), voteResult.profile.nmsMs);
+    fullResTimings.insert(QStringLiteral("elapsedMs"), voteResult.profile.elapsedMs);
+    output.insert(QStringLiteral("timingsJson"), QString::fromUtf8(QJsonDocument(fullResTimings).toJson(QJsonDocument::Compact)));
+    QJsonObject fullResCounts;
+    fullResCounts.insert(QStringLiteral("rawContourCount"), voteResult.profile.rawContourCount);
+    fullResCounts.insert(QStringLiteral("acceptedContourCount"), voteResult.profile.acceptedContourCount);
+    fullResCounts.insert(QStringLiteral("sampledPointCount"), voteResult.profile.sampledPointCount);
+    fullResCounts.insert(QStringLiteral("templateFeatureCount"), voteResult.profile.templateFeatureCount);
+    fullResCounts.insert(QStringLiteral("rawHypothesisCount"), voteResult.profile.rawHypothesisCount);
+    fullResCounts.insert(QStringLiteral("distanceScoredHypothesisCount"), voteResult.profile.distanceScoredHypothesisCount);
+    fullResCounts.insert(QStringLiteral("acceptedPoseCount"), voteResult.profile.acceptedPoseCount);
+    fullResCounts.insert(QStringLiteral("rejectedPoseCount"), voteResult.profile.rejectedPoseCount);
+    fullResCounts.insert(QStringLiteral("accumulatorPeakPoseCount"), static_cast<int>(voteResult.debug.accumulatorPeakPoses.size()));
+    fullResCounts.insert(QStringLiteral("supportPassedHypothesisCount"), static_cast<int>(voteResult.debug.supportPassedHypotheses.size()));
+    fullResCounts.insert(QStringLiteral("distanceScoredDebugPoseCount"), static_cast<int>(voteResult.debug.distanceScoredHypotheses.size()));
+    output.insert(QStringLiteral("countsJson"), QString::fromUtf8(QJsonDocument(fullResCounts).toJson(QJsonDocument::Compact)));
+
+    QJsonObject fullResReport;
+    fullResReport.insert(QStringLiteral("type"), QStringLiteral("ShapeMatchUiCoarseRunReport"));
+    fullResReport.insert(QStringLiteral("version"), 1);
+    fullResReport.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    fullResReport.insert(QStringLiteral("ok"), voteResult.ok);
+    fullResReport.insert(QStringLiteral("algorithm"), QStringLiteral("DirectDirectionDistanceField"));
+    fullResReport.insert(QStringLiteral("message"), m_shapeMatchDiagnostics);
+    fullResReport.insert(QStringLiteral("imageWidth"), m_image.width());
+    fullResReport.insert(QStringLiteral("imageHeight"), m_image.height());
+    fullResReport.insert(QStringLiteral("templateRoi0"), rectToJson(m_shapeTemplateRoi));
+    fullResReport.insert(QStringLiteral("templatePointCount"), m_shapeTemplateModel.pointCount());
+    fullResReport.insert(QStringLiteral("templateBBox0"), cvRectToJson(m_shapeTemplateModel.bbox0));
+    fullResReport.insert(QStringLiteral("timings"), fullResTimings);
+    fullResReport.insert(QStringLiteral("counts"), fullResCounts);
+    QJsonObject fullResParams;
+    fullResParams.insert(QStringLiteral("processingLevel"), 2);
+    fullResParams.insert(QStringLiteral("poseCoordinateLevel"), 0);
+    fullResParams.insert(QStringLiteral("cannyLow"), voteOptions.cannyLow);
+    fullResParams.insert(QStringLiteral("cannyHigh"), voteOptions.cannyHigh);
+    fullResParams.insert(QStringLiteral("gaussianSigma"), voteOptions.gaussianSigma);
+    fullResParams.insert(QStringLiteral("minAreaRatio"), voteOptions.minAreaRatio);
+    fullResParams.insert(QStringLiteral("maxContoursAfterRectFilter"), voteOptions.maxContoursAfterRectFilter);
+    fullResParams.insert(QStringLiteral("maxSampledPointsPerContour"), voteOptions.maxSampledPointsPerContour);
+    fullResParams.insert(QStringLiteral("maxTemplateFeatures"), voteOptions.maxTemplateFeatures);
+    fullResParams.insert(QStringLiteral("maxHypothesesForDistanceScoring"), voteOptions.maxHypothesesForDistanceScoring);
+    fullResParams.insert(QStringLiteral("angleBinSizeDeg"), voteOptions.angleBinSizeDeg);
+    fullResParams.insert(QStringLiteral("restrictVoteAnglesByContourRect"), voteOptions.restrictVoteAnglesByContourRect);
+    fullResParams.insert(QStringLiteral("voteAngleAreaRatioMin"), voteOptions.voteAngleAreaRatioMin);
+    fullResParams.insert(QStringLiteral("voteAngleAreaRatioMax"), voteOptions.voteAngleAreaRatioMax);
+    fullResParams.insert(QStringLiteral("voteAngleSearchWindowDeg"), voteOptions.voteAngleSearchWindowDeg);
+    fullResParams.insert(QStringLiteral("includePerpendicularVoteAngles"), voteOptions.includePerpendicularVoteAngles);
+    fullResParams.insert(QStringLiteral("directDistanceSearchStepPx"), voteOptions.directDistanceSearchStepPx);
+    fullResParams.insert(QStringLiteral("directDistanceTopKPerContour"), voteOptions.directDistanceTopKPerContour);
+    fullResParams.insert(QStringLiteral("minDirectDistanceSearchScore"), voteOptions.minDirectDistanceSearchScore);
+    fullResParams.insert(QStringLiteral("minDirectionDistanceScore"), voteOptions.minDirectionDistanceScore);
+    fullResParams.insert(QStringLiteral("directDistanceSearchWindowLongSideFactor"), voteOptions.directDistanceSearchWindowLongSideFactor);
+    fullResParams.insert(QStringLiteral("directDistanceSearchWindowMinRadiusPx"), voteOptions.directDistanceSearchWindowMinRadiusPx);
+    fullResParams.insert(QStringLiteral("directDistanceSearchWindowPaddingPx"), voteOptions.directDistanceSearchWindowPaddingPx);
+    fullResParams.insert(QStringLiteral("directDistanceSupportScoreWeight"), voteOptions.directDistanceSupportScoreWeight);
+    fullResParams.insert(QStringLiteral("directDistanceContourNmsCenterPx"), voteOptions.directDistanceContourNmsCenterPx);
+    fullResParams.insert(QStringLiteral("directDistanceContourNmsAngleDeg"), voteOptions.directDistanceContourNmsAngleDeg);
+    fullResReport.insert(QStringLiteral("effectiveParams"), fullResParams);
+    fullResReport.insert(QStringLiteral("groundTruthTrace"), groundTruthTrace);
+    if (m_shapeGroundTruth.valid) {
+        fullResReport.insert(QStringLiteral("groundTruth"), shapeGroundTruthToJson(m_shapeGroundTruth));
+    }
+    QJsonArray accumulatorPeakPoses;
+    for (const FullResContourVotePose& pose : voteResult.debug.accumulatorPeakPoses) {
+        accumulatorPeakPoses.append(fullResPoseToJson(pose));
+    }
+    fullResReport.insert(QStringLiteral("accumulatorPeakPoses"), accumulatorPeakPoses);
+    QJsonArray supportPassedHypotheses;
+    for (const FullResContourVotePose& pose : voteResult.debug.supportPassedHypotheses) {
+        supportPassedHypotheses.append(fullResPoseToJson(pose));
+    }
+    fullResReport.insert(QStringLiteral("supportPassedHypotheses"), supportPassedHypotheses);
+    QJsonArray distanceScoredHypotheses;
+    for (const FullResContourVotePose& pose : voteResult.debug.distanceScoredHypotheses) {
+        distanceScoredHypotheses.append(fullResPoseToJson(pose));
+    }
+    fullResReport.insert(QStringLiteral("distanceScoredHypotheses"), distanceScoredHypotheses);
+    QJsonArray acceptedPoses;
+    for (const FullResContourVotePose& pose : voteResult.poses) {
+        acceptedPoses.append(fullResPoseToJson(pose));
+    }
+    fullResReport.insert(QStringLiteral("acceptedPoses"), acceptedPoses);
+    QJsonArray rejectedPoses;
+    for (const FullResContourVotePose& pose : voteResult.rejectedPoses) {
+        rejectedPoses.append(fullResPoseToJson(pose));
+    }
+    fullResReport.insert(QStringLiteral("rejectedPoses"), rejectedPoses);
+    fullResReport.insert(QStringLiteral("rejectedPoseReasonCounts"),
+                         rejectedPoseReasonCountsJson(voteResult.rejectedPoses));
+    QJsonObject fullResVisualizationFiles;
+    fullResVisualizationFiles.insert(QStringLiteral("enabled"), false);
+    fullResVisualizationFiles.insert(QStringLiteral("message"), QStringLiteral("image saving disabled"));
+    fullResReport.insert(QStringLiteral("visualizationFiles"), fullResVisualizationFiles);
+
+    if (!voteResult.poses.empty()) {
+        const FullResContourVotePose& best = voteResult.poses.front();
+        output.insert(QStringLiteral("bestX"), best.pose0.x);
+        output.insert(QStringLiteral("bestY"), best.pose0.y);
+        output.insert(QStringLiteral("bestAngleDeg"), best.pose0.angleDeg);
+        output.insert(QStringLiteral("bestScore"), best.finalScore);
+        output.insert(QStringLiteral("bestVoteScore"), best.voteScore);
+        output.insert(QStringLiteral("bestDistanceScore"), best.distanceScore);
+        output.insert(QStringLiteral("bestSupportRatio"), best.templateSupportRatio);
+        QJsonObject bestPose;
+        bestPose.insert(QStringLiteral("x"), best.pose0.x);
+        bestPose.insert(QStringLiteral("y"), best.pose0.y);
+        bestPose.insert(QStringLiteral("angleDeg"), best.pose0.angleDeg);
+        bestPose.insert(QStringLiteral("finalScore"), best.finalScore);
+        bestPose.insert(QStringLiteral("voteScore"), best.voteScore);
+        bestPose.insert(QStringLiteral("distanceScore"), best.distanceScore);
+        bestPose.insert(QStringLiteral("templateSupportRatio"), best.templateSupportRatio);
+        bestPose.insert(QStringLiteral("voteCount"), best.voteCount);
+        bestPose.insert(QStringLiteral("contourId"), best.contourId);
+        fullResReport.insert(QStringLiteral("bestPose"), bestPose);
+    }
+    QString fullResReportError;
+    const QString fullResReportPath = defaultShapeMatchReportPath();
+    const bool fullResReportSaved = saveJsonObject(fullResReportPath, fullResReport, &fullResReportError);
+    output.insert(QStringLiteral("reportSaved"), fullResReportSaved);
+    output.insert(QStringLiteral("reportPath"), fullResReportPath);
+    if (!fullResReportSaved) {
+        output.insert(QStringLiteral("reportError"), fullResReportError);
+    }
+    return output;
+
     PreprocessOptions preprocessOptions;
     preprocessOptions.enableDebug = true;
     const ImagePreprocessResult preprocess = ImagePreprocessor(params).preprocess(gray0, preprocessOptions);
@@ -2154,20 +3509,14 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     QElapsedTimer coarseTimer;
     coarseTimer.start();
     const ContourCoarseResult contourCoarse =
-        ContourCoarseMatcher(params).match(
-            m_shapeTemplateModel,
+        ContourCoarseMatcher(params).extractRectanglesFromEdgeBinary(
             preprocess.pyramid.gray2,
-            preprocess.level2.edgeBinary2.empty() ? preprocess.level2.edge2 : preprocess.level2.edgeBinary2,
-            preprocess.pyramid.geometry,
-            preprocess.pyramid.gray0.size(),
-            contourOptions);
+            preprocess.level2.edgeBinary2.empty() ? preprocess.level2.edge2 : preprocess.level2.edgeBinary2);
     const qint64 coarseElapsedMs = coarseTimer.elapsed();
     qInfo() << "[ShapeMatch] contour coarse elapsedMs" << coarseElapsedMs
             << "contours" << contourCoarse.rectangles.size()
             << "acceptedRectangles" << contourCoarse.acceptedRectangles.size()
-            << "rejectedRectangles" << contourCoarse.rejectedRectangles.size()
-            << "chamferL2Poses" << contourCoarse.candidatesWithChamferPose.size()
-            << "chamferL2Rejected" << contourCoarse.rejectedCandidates.size();
+            << "rejectedRectangles" << contourCoarse.rejectedRectangles.size();
 
     Rectangle2f templateRect2 = m_shapeTemplateModel.contourModel.rectangle2.isValid()
         ? m_shapeTemplateModel.contourModel.rectangle2
@@ -2186,16 +3535,13 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     selectedRectangles.reserve(contourCoarse.acceptedRectangles.size());
     for (const ContourRectangle& rectangle : contourCoarse.acceptedRectangles) {
         const Rectangle2f rect0 = mapRectangle2ByCorners(rectangle.rect2, preprocess.pyramid.geometry.level2ToLevel0);
-        const cv::Rect roi0 = axisAlignedRectFromRectangle2(rect0);
-        const qint64 roiArea = static_cast<qint64>(std::max(0, roi0.width)) * static_cast<qint64>(std::max(0, roi0.height));
         const double rect2Area0 = rectangle2Area(rect0);
         if (rect2Area0 >= templateAreaThreshold) {
             selectedRectangles.push_back(&rectangle);
         }
     }
 
-    const bool hasChamferL2Poses = !contourCoarse.candidatesWithChamferPose.empty();
-    const bool ok = contourCoarse.ok && (!selectedRectangles.empty() || hasChamferL2Poses);
+    const bool ok = contourCoarse.ok && !selectedRectangles.empty();
     const QString selectionMessage = ok
         ? QStringLiteral("ok")
         : QStringLiteral("no contour Rectangle2 area >= template Rectangle2 area * 0.8");
@@ -2210,13 +3556,11 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
                  .arg(static_cast<int>(selectedRectangles.size()))
                  .arg(templateRect2Area, 0, 'f', 1)
                  .arg(templateAreaThreshold, 0, 'f', 1);
-    lines << QStringLiteral("chamferL2Poses=%1 chamferL2Rejected=%2")
-                 .arg(static_cast<int>(contourCoarse.candidatesWithChamferPose.size()))
-                 .arg(static_cast<int>(contourCoarse.rejectedCandidates.size()));
     lines << QStringLiteral("canny=[%1,%2] sigma=%3")
                  .arg(params.contourCoarse.cannyLow, 0, 'f', 1)
                  .arg(params.contourCoarse.cannyHigh, 0, 'f', 1)
                  .arg(params.contourCoarse.gaussianSigma, 0, 'f', 2);
+    lines << QStringLiteral("level2Response=skipped");
     lines << QStringLiteral("phase5To8=skipped");
 
     if (selectedRectangles.empty()) {
@@ -2226,34 +3570,41 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
 
     if (m_display) {
         m_display->clearToolGraphics(QString::fromLatin1(shapeMatchToolId));
-        int markerIndex = 0;
-        for (const Candidate& candidate : contourCoarse.candidatesWithChamferPose) {
-            if (!candidate.hasChamferL2Pose || !candidate.chamferL2Pose0.valid) {
+        int rectangleIndex = 0;
+        for (const ContourRectangle* rectangle : selectedRectangles) {
+            const Rectangle2f rect0 = mapRectangle2ByCorners(rectangle->rect2, preprocess.pyramid.geometry.level2ToLevel0);
+            const std::vector<cv::Point2f> corners = rectangle2Corners(rect0);
+            if (corners.size() != 4) {
                 continue;
             }
-            m_display->addToolPointMarker(QString::fromLatin1(shapeMatchToolId),
-                                          QStringLiteral("chamfer_l2_center_%1").arg(markerIndex++),
-                                          candidate.chamferL2Pose0.x,
-                                          candidate.chamferL2Pose0.y,
-                                          80,
-                                          220,
-                                          120,
-                                          18.0);
-        }
-        if (markerIndex == 0) {
-            for (const ContourRectangle* rectangle : selectedRectangles) {
-                const Rectangle2f rect0 = mapRectangle2ByCorners(rectangle->rect2, preprocess.pyramid.geometry.level2ToLevel0);
-                m_display->addToolPointMarker(QString::fromLatin1(shapeMatchToolId),
-                                              QStringLiteral("selected_center_%1").arg(markerIndex++),
-                                              rect0.center.x,
-                                              rect0.center.y,
-                                              40,
-                                              255,
-                                              120,
-                                              18.0);
+            for (int edgeIndex = 0; edgeIndex < 4; ++edgeIndex) {
+                const cv::Point2f& a = corners[static_cast<size_t>(edgeIndex)];
+                const cv::Point2f& b = corners[static_cast<size_t>((edgeIndex + 1) % 4)];
+                m_display->addToolLine(QString::fromLatin1(shapeMatchToolId),
+                                       QStringLiteral("selected_rectangle2_%1_edge_%2").arg(rectangleIndex).arg(edgeIndex),
+                                       a.x,
+                                       a.y,
+                                       b.x,
+                                       b.y,
+                                       40,
+                                       255,
+                                       120);
             }
+            m_display->addToolPointMarker(QString::fromLatin1(shapeMatchToolId),
+                                          QStringLiteral("selected_rectangle2_%1_center").arg(rectangleIndex),
+                                          rect0.center.x,
+                                          rect0.center.y,
+                                          40,
+                                          255,
+                                          120,
+                                          10.0);
+            ++rectangleIndex;
         }
     }
+
+    const QJsonObject visualizationFiles = saveShapeMatchV1Visualizations(gray0, params, preprocess, contourCoarse);
+    lines << QStringLiteral("visualizationImageSave=%1")
+                 .arg(visualizationFiles.value(QStringLiteral("message")).toString(QStringLiteral("disabled")));
 
     QJsonObject report;
     report.insert(QStringLiteral("type"), QStringLiteral("ShapeMatchUiCoarseRunReport"));
@@ -2266,6 +3617,7 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     report.insert(QStringLiteral("templateRoi0"), rectToJson(m_shapeTemplateRoi));
     report.insert(QStringLiteral("templatePointCount"), m_shapeTemplateModel.pointCount());
     report.insert(QStringLiteral("templateBBox0"), cvRectToJson(m_shapeTemplateModel.bbox0));
+    report.insert(QStringLiteral("visualizationFiles"), visualizationFiles);
 
     QJsonObject effectiveParams;
     effectiveParams.insert(QStringLiteral("level2CannyLow"), params.level2Edge.cannyLow);
@@ -2282,6 +3634,13 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     QJsonObject timings;
     timings.insert(QStringLiteral("preprocessMs"), preprocess.elapsedMs);
     timings.insert(QStringLiteral("contourRectanglesMs"), contourCoarse.elapsedMs);
+    timings.insert(QStringLiteral("lineModL2OrientationBuildMs"), contourCoarse.lineModL2Profile.orientationBuildMs);
+    timings.insert(QStringLiteral("lineModL2TemplateL2BuildMs"), contourCoarse.lineModL2Profile.templateL2BuildMs);
+    timings.insert(QStringLiteral("lineModL2SearchMs"), contourCoarse.lineModL2Profile.searchMs);
+    timings.insert(QStringLiteral("softLineMod360OrientationBuildMs"), 0.0);
+    timings.insert(QStringLiteral("softLineMod360TemplateL2BuildMs"), 0.0);
+    timings.insert(QStringLiteral("softLineMod360DenseSearchMs"), 0.0);
+    timings.insert(QStringLiteral("softLineMod360PeakNmsMs"), 0.0);
     timings.insert(QStringLiteral("chamferL2ElapsedMs"), contourCoarse.chamferL2Profile.elapsedMs);
     timings.insert(QStringLiteral("chamferL2EdgeBinaryBuildMs"), contourCoarse.chamferL2Profile.edgeBinaryBuildMs);
     timings.insert(QStringLiteral("chamferL2DistanceTransformMs"), contourCoarse.chamferL2Profile.distanceTransformMs);
@@ -2303,6 +3662,9 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     counts.insert(QStringLiteral("rawContours"), static_cast<int>(contourCoarse.rectangles.size()));
     counts.insert(QStringLiteral("acceptedContourRectangles"), static_cast<int>(contourCoarse.acceptedRectangles.size()));
     counts.insert(QStringLiteral("selectedContourRectangles"), static_cast<int>(selectedRectangles.size()));
+    counts.insert(QStringLiteral("lineModL2Poses"), static_cast<int>(contourCoarse.candidatesWithLineModPose.size()));
+    counts.insert(QStringLiteral("softLineMod360Poses"), static_cast<int>(contourCoarse.candidatesWithSoftLineModPose.size()));
+    counts.insert(QStringLiteral("lineModL2RejectedCandidates"), static_cast<int>(contourCoarse.rejectedCandidates.size()));
     counts.insert(QStringLiteral("chamferL2Poses"), static_cast<int>(contourCoarse.candidatesWithChamferPose.size()));
     counts.insert(QStringLiteral("chamferL2RejectedCandidates"), static_cast<int>(contourCoarse.rejectedCandidates.size()));
     counts.insert(QStringLiteral("selectionRejectedContourRectangles"),
@@ -2320,6 +3682,16 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     counts.insert(QStringLiteral("chamferTemplateOffsetMin"), contourCoarse.chamferL2Profile.templateOffsetMin);
     counts.insert(QStringLiteral("chamferTemplateOffsetMax"), contourCoarse.chamferL2Profile.templateOffsetMax);
     counts.insert(QStringLiteral("chamferTemplateOffsetAvg"), contourCoarse.chamferL2Profile.templateOffsetAvg);
+    counts.insert(QStringLiteral("lineModOrientationBinCount"), contourCoarse.lineModL2Profile.orientationBinCount);
+    counts.insert(QStringLiteral("lineModTemplateFeatureMin"), contourCoarse.lineModL2Profile.templateFeatureMin);
+    counts.insert(QStringLiteral("lineModTemplateFeatureMax"), contourCoarse.lineModL2Profile.templateFeatureMax);
+    counts.insert(QStringLiteral("lineModTemplateFeatureAvg"), contourCoarse.lineModL2Profile.templateFeatureAvg);
+    counts.insert(QStringLiteral("lineModPointEvaluations"), static_cast<double>(contourCoarse.lineModL2Profile.pointEvaluations));
+    counts.insert(QStringLiteral("softLineMod360OrientationBinCount"), contourCoarse.softLineMod360Profile.orientationBinCount);
+    counts.insert(QStringLiteral("softLineMod360TemplateFeatureMin"), contourCoarse.softLineMod360Profile.templateFeatureMin);
+    counts.insert(QStringLiteral("softLineMod360TemplateFeatureMax"), contourCoarse.softLineMod360Profile.templateFeatureMax);
+    counts.insert(QStringLiteral("softLineMod360TemplateFeatureAvg"), contourCoarse.softLineMod360Profile.templateFeatureAvg);
+    counts.insert(QStringLiteral("softLineMod360PointEvaluations"), static_cast<double>(contourCoarse.softLineMod360Profile.pointEvaluations));
     counts.insert(QStringLiteral("chamferTotalSearchRoiArea"), contourCoarse.chamferL2Profile.totalSearchRoiArea);
     counts.insert(QStringLiteral("chamferTotalEdgePointCountInSearchRoi"), contourCoarse.chamferL2Profile.totalEdgePointCountInSearchRoi);
     counts.insert(QStringLiteral("chamferTotalEdgePointCountInRectangle2"), contourCoarse.chamferL2Profile.totalEdgePointCountInRectangle2);
@@ -2381,10 +3753,63 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
                           static_cast<double>(contourCoarse.chamferL2Profile.refineCalls));
     report.insert(QStringLiteral("chamferL2Profile"), chamferProfile);
 
+    QJsonObject lineModProfile;
+    lineModProfile.insert(QStringLiteral("orientationBinCount"),
+                          contourCoarse.lineModL2Profile.orientationBinCount);
+    lineModProfile.insert(QStringLiteral("rectangleCandidateCount"),
+                          contourCoarse.lineModL2Profile.rectangleCandidateCount);
+    lineModProfile.insert(QStringLiteral("acceptedCandidateCount"),
+                          contourCoarse.lineModL2Profile.acceptedCandidateCount);
+    lineModProfile.insert(QStringLiteral("rejectedCandidateCount"),
+                          contourCoarse.lineModL2Profile.rejectedCandidateCount);
+    lineModProfile.insert(QStringLiteral("templateFeatureMin"),
+                          contourCoarse.lineModL2Profile.templateFeatureMin);
+    lineModProfile.insert(QStringLiteral("templateFeatureMax"),
+                          contourCoarse.lineModL2Profile.templateFeatureMax);
+    lineModProfile.insert(QStringLiteral("templateFeatureAvg"),
+                          contourCoarse.lineModL2Profile.templateFeatureAvg);
+    lineModProfile.insert(QStringLiteral("pointEvaluations"),
+                          static_cast<double>(contourCoarse.lineModL2Profile.pointEvaluations));
+    lineModProfile.insert(QStringLiteral("orientationBuildMs"),
+                          contourCoarse.lineModL2Profile.orientationBuildMs);
+    lineModProfile.insert(QStringLiteral("templateL2BuildMs"),
+                          contourCoarse.lineModL2Profile.templateL2BuildMs);
+    lineModProfile.insert(QStringLiteral("searchMs"),
+                          contourCoarse.lineModL2Profile.searchMs);
+    report.insert(QStringLiteral("lineModL2Profile"), lineModProfile);
+
+    QJsonObject softLineMod360Profile;
+    softLineMod360Profile.insert(QStringLiteral("orientationBinCount"),
+                                 contourCoarse.softLineMod360Profile.orientationBinCount);
+    softLineMod360Profile.insert(QStringLiteral("rectangleCandidateCount"),
+                                 contourCoarse.softLineMod360Profile.rectangleCandidateCount);
+    softLineMod360Profile.insert(QStringLiteral("acceptedCandidateCount"),
+                                 contourCoarse.softLineMod360Profile.acceptedCandidateCount);
+    softLineMod360Profile.insert(QStringLiteral("rejectedCandidateCount"),
+                                 contourCoarse.softLineMod360Profile.rejectedCandidateCount);
+    softLineMod360Profile.insert(QStringLiteral("templateFeatureMin"),
+                                 contourCoarse.softLineMod360Profile.templateFeatureMin);
+    softLineMod360Profile.insert(QStringLiteral("templateFeatureMax"),
+                                 contourCoarse.softLineMod360Profile.templateFeatureMax);
+    softLineMod360Profile.insert(QStringLiteral("templateFeatureAvg"),
+                                 contourCoarse.softLineMod360Profile.templateFeatureAvg);
+    softLineMod360Profile.insert(QStringLiteral("pointEvaluations"),
+                                 static_cast<double>(contourCoarse.softLineMod360Profile.pointEvaluations));
+    softLineMod360Profile.insert(QStringLiteral("orientationBuildMs"),
+                                 contourCoarse.softLineMod360Profile.orientationBuildMs);
+    softLineMod360Profile.insert(QStringLiteral("templateL2BuildMs"),
+                                 contourCoarse.softLineMod360Profile.templateL2BuildMs);
+    softLineMod360Profile.insert(QStringLiteral("denseSearchMs"),
+                                 contourCoarse.softLineMod360Profile.denseSearchMs);
+    softLineMod360Profile.insert(QStringLiteral("peakNmsMs"),
+                                 contourCoarse.softLineMod360Profile.peakNmsMs);
+    report.insert(QStringLiteral("softLineMod360Profile"), softLineMod360Profile);
+
     QJsonObject phaseMessages;
     phaseMessages.insert(QStringLiteral("contourRectangles"), QString::fromStdString(contourCoarse.message));
-    phaseMessages.insert(QStringLiteral("chamferLevel2"),
-                         hasChamferL2Poses ? QStringLiteral("ok") : QStringLiteral("no accepted Chamfer Level2 pose"));
+    phaseMessages.insert(QStringLiteral("chamferLevel2"), QStringLiteral("skipped"));
+    phaseMessages.insert(QStringLiteral("lineModLevel2"), QStringLiteral("skipped"));
+    phaseMessages.insert(QStringLiteral("softLineMod360Level2"), QStringLiteral("skipped"));
     phaseMessages.insert(QStringLiteral("candidateGeneration"), QStringLiteral("skipped"));
     phaseMessages.insert(QStringLiteral("candidateFilter"), QStringLiteral("skipped"));
     phaseMessages.insert(QStringLiteral("edgeIntersection"), QStringLiteral("skipped"));
@@ -2456,6 +3881,144 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     }
     report.insert(QStringLiteral("allAcceptedContourRectangles"), allAcceptedArray);
     report.insert(QStringLiteral("selectionRejectedContourRectangles"), selectionRejectedArray);
+
+    QJsonArray lineModArray;
+    for (const Candidate& candidate : contourCoarse.candidatesWithLineModPose) {
+        QJsonObject item;
+        item.insert(QStringLiteral("candidateId"), candidate.id);
+        item.insert(QStringLiteral("contourId"), candidate.contourId);
+        item.insert(QStringLiteral("hasLineModPose"), candidate.hasLineModPose);
+        item.insert(QStringLiteral("lineModScore"), candidate.lineModScore);
+        item.insert(QStringLiteral("normalScore"), candidate.lineModNormalScore);
+        item.insert(QStringLiteral("mirrorScore"), candidate.lineModMirrorScore);
+        item.insert(QStringLiteral("mirrorSeparation"), candidate.lineModMirrorSeparation);
+        item.insert(QStringLiteral("angleIndex"), candidate.lineModAngleIndex);
+        item.insert(QStringLiteral("xL2"), candidate.lineModPoseL2.x);
+        item.insert(QStringLiteral("yL2"), candidate.lineModPoseL2.y);
+        item.insert(QStringLiteral("x"), candidate.lineModPose0.x);
+        item.insert(QStringLiteral("y"), candidate.lineModPose0.y);
+        item.insert(QStringLiteral("angleDeg"), candidate.lineModPose0.angleDeg);
+        item.insert(QStringLiteral("valid"), candidate.lineModPose0.valid);
+        lineModArray.append(item);
+    }
+    report.insert(QStringLiteral("lineModL2Candidates"), lineModArray);
+
+    QJsonArray lineModDataArray;
+    for (const LineModL2CandidateData& data : contourCoarse.lineModL2CandidateData) {
+        QJsonObject item;
+        item.insert(QStringLiteral("candidateId"), data.candidateId);
+        item.insert(QStringLiteral("searchRoiL2"), cvRectToJson(data.searchRoiL2));
+        item.insert(QStringLiteral("coarsePeakCount"), static_cast<int>(data.coarsePeaks.size()));
+        item.insert(QStringLiteral("refinedPeakCount"), static_cast<int>(data.refinedPeaks.size()));
+        item.insert(QStringLiteral("acceptedPeakCount"), static_cast<int>(data.acceptedPeaks.size()));
+        item.insert(QStringLiteral("rejectedPeakCount"), static_cast<int>(data.rejectedPeaks.size()));
+        item.insert(QStringLiteral("ok"), data.ok);
+        item.insert(QStringLiteral("message"), QString::fromStdString(data.message));
+        QJsonArray peaks;
+        for (const LineModL2Peak& peak : data.acceptedPeaks) {
+            QJsonObject peakJson;
+            peakJson.insert(QStringLiteral("xL2"), peak.centerL2.x);
+            peakJson.insert(QStringLiteral("yL2"), peak.centerL2.y);
+            peakJson.insert(QStringLiteral("angleDeg"), peak.angleDeg);
+            peakJson.insert(QStringLiteral("score"), peak.score);
+            peakJson.insert(QStringLiteral("normalScore"), peak.normalScore);
+            peakJson.insert(QStringLiteral("mirrorScore"), peak.mirrorScore);
+            peakJson.insert(QStringLiteral("angleIndex"), peak.angleIndex);
+            peaks.append(peakJson);
+        }
+        item.insert(QStringLiteral("acceptedPeaks"), peaks);
+        lineModDataArray.append(item);
+    }
+    report.insert(QStringLiteral("lineModL2CandidateData"), lineModDataArray);
+
+    QJsonArray lineModProfileCandidatesArray;
+    for (const LineModL2CandidateProfile& profile : contourCoarse.lineModL2Profile.candidates) {
+        QJsonObject item;
+        item.insert(QStringLiteral("candidateId"), profile.candidateId);
+        item.insert(QStringLiteral("contourId"), profile.contourId);
+        item.insert(QStringLiteral("searchRoiL2"), cvRectToJson(profile.searchRoiL2));
+        item.insert(QStringLiteral("angleCount"), profile.angleCount);
+        item.insert(QStringLiteral("featureCountMin"), profile.featureCountMin);
+        item.insert(QStringLiteral("featureCountMax"), profile.featureCountMax);
+        item.insert(QStringLiteral("featureCountAvg"), profile.featureCountAvg);
+        item.insert(QStringLiteral("pointEvaluations"), static_cast<double>(profile.pointEvaluations));
+        item.insert(QStringLiteral("searchMs"), profile.searchMs);
+        item.insert(QStringLiteral("acceptedPeakCount"), profile.acceptedPeakCount);
+        item.insert(QStringLiteral("bestPeakScore"), profile.bestPeakScore);
+        item.insert(QStringLiteral("message"), QString::fromStdString(profile.message));
+        lineModProfileCandidatesArray.append(item);
+    }
+    report.insert(QStringLiteral("lineModL2CandidateProfiles"), lineModProfileCandidatesArray);
+
+    QJsonArray softLineMod360Array;
+    for (const Candidate& candidate : contourCoarse.candidatesWithSoftLineModPose) {
+        QJsonObject item;
+        item.insert(QStringLiteral("candidateId"), candidate.id);
+        item.insert(QStringLiteral("contourId"), candidate.contourId);
+        item.insert(QStringLiteral("hasSoftLineModPose"), candidate.hasSoftLineModPose);
+        item.insert(QStringLiteral("softLineModScore"), candidate.softLineModScore);
+        item.insert(QStringLiteral("normalScore"), candidate.softLineModNormalScore);
+        item.insert(QStringLiteral("mirrorScore"), candidate.softLineModMirrorScore);
+        item.insert(QStringLiteral("mirrorSeparation"), candidate.softLineModMirrorSeparation);
+        item.insert(QStringLiteral("normalToMirrorRatio"), candidate.softLineModNormalToMirrorRatio);
+        item.insert(QStringLiteral("mirrorRejected"), candidate.softLineModMirrorRejected);
+        item.insert(QStringLiteral("angleIndex"), candidate.softLineModAngleIndex);
+        item.insert(QStringLiteral("xL2"), candidate.softLineModPoseL2.x);
+        item.insert(QStringLiteral("yL2"), candidate.softLineModPoseL2.y);
+        item.insert(QStringLiteral("x"), candidate.softLineModPose0.x);
+        item.insert(QStringLiteral("y"), candidate.softLineModPose0.y);
+        item.insert(QStringLiteral("angleDeg"), candidate.softLineModPose0.angleDeg);
+        item.insert(QStringLiteral("valid"), candidate.softLineModPose0.valid);
+        softLineMod360Array.append(item);
+    }
+    report.insert(QStringLiteral("softLineMod360Candidates"), softLineMod360Array);
+
+    QJsonArray softLineMod360DataArray;
+    for (const SoftLineMod360CandidateData& data : contourCoarse.softLineMod360CandidateData) {
+        QJsonObject item;
+        item.insert(QStringLiteral("candidateId"), data.candidateId);
+        item.insert(QStringLiteral("searchRoiL2"), cvRectToJson(data.searchRoiL2));
+        item.insert(QStringLiteral("rectangle2L2CenterX"), data.rectangle2L2.center.x);
+        item.insert(QStringLiteral("rectangle2L2CenterY"), data.rectangle2L2.center.y);
+        item.insert(QStringLiteral("peakCount"), static_cast<int>(data.peaks.size()));
+        item.insert(QStringLiteral("acceptedPeakCount"), static_cast<int>(data.acceptedPeaks.size()));
+        item.insert(QStringLiteral("rejectedPeakCount"), static_cast<int>(data.rejectedPeaks.size()));
+        item.insert(QStringLiteral("ok"), data.ok);
+        item.insert(QStringLiteral("message"), QString::fromStdString(data.message));
+        item.insert(QStringLiteral("hasBestResponseMap"), !data.bestResponseMap.empty());
+        QJsonArray peaks;
+        for (const SoftLineMod360Peak& peak : data.acceptedPeaks) {
+            QJsonObject peakJson;
+            peakJson.insert(QStringLiteral("xL2"), peak.centerL2.x);
+            peakJson.insert(QStringLiteral("yL2"), peak.centerL2.y);
+            peakJson.insert(QStringLiteral("x"), peak.center0.x);
+            peakJson.insert(QStringLiteral("y"), peak.center0.y);
+            peakJson.insert(QStringLiteral("angleDeg"), peak.angleDeg);
+            peakJson.insert(QStringLiteral("score"), peak.score);
+            peakJson.insert(QStringLiteral("normalScore"), peak.normalScore);
+            peakJson.insert(QStringLiteral("mirrorScore"), peak.mirrorScore);
+            peakJson.insert(QStringLiteral("mirrorSeparation"), peak.mirrorSeparation);
+            peakJson.insert(QStringLiteral("normalToMirrorRatio"), peak.normalToMirrorRatio);
+            peakJson.insert(QStringLiteral("angleIndex"), peak.angleIndex);
+            peaks.append(peakJson);
+        }
+        item.insert(QStringLiteral("acceptedPeaks"), peaks);
+        QJsonArray rejectedPeaks;
+        for (const SoftLineMod360Peak& peak : data.rejectedPeaks) {
+            QJsonObject peakJson;
+            peakJson.insert(QStringLiteral("xL2"), peak.centerL2.x);
+            peakJson.insert(QStringLiteral("yL2"), peak.centerL2.y);
+            peakJson.insert(QStringLiteral("angleDeg"), peak.angleDeg);
+            peakJson.insert(QStringLiteral("score"), peak.score);
+            peakJson.insert(QStringLiteral("normalScore"), peak.normalScore);
+            peakJson.insert(QStringLiteral("mirrorScore"), peak.mirrorScore);
+            peakJson.insert(QStringLiteral("rejectReason"), QString::fromStdString(peak.rejectReason));
+            rejectedPeaks.append(peakJson);
+        }
+        item.insert(QStringLiteral("rejectedPeaks"), rejectedPeaks);
+        softLineMod360DataArray.append(item);
+    }
+    report.insert(QStringLiteral("softLineMod360CandidateData"), softLineMod360DataArray);
 
     QJsonArray chamferArray;
     for (const Candidate& candidate : contourCoarse.candidatesWithChamferPose) {
@@ -2573,6 +4136,8 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     output.insert(QStringLiteral("rawCandidates"), 0);
     output.insert(QStringLiteral("filteredCandidates"), 0);
     output.insert(QStringLiteral("contourRectangles"), static_cast<int>(selectedRectangles.size()));
+    output.insert(QStringLiteral("lineModL2Candidates"), static_cast<int>(contourCoarse.candidatesWithLineModPose.size()));
+    output.insert(QStringLiteral("softLineMod360Candidates"), static_cast<int>(contourCoarse.candidatesWithSoftLineModPose.size()));
     output.insert(QStringLiteral("chamferL2Candidates"), static_cast<int>(contourCoarse.candidatesWithChamferPose.size()));
     output.insert(QStringLiteral("responseCandidates"), 0);
     output.insert(QStringLiteral("reportSaved"), reportSaved);
@@ -2604,6 +4169,289 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     return output;
 }
 
+bool IntegratedDemoController::buildShapeTemplateV2FromCurrentModelRoi()
+{
+    return buildShapeTemplateV2FromCurrentModelRoiWithParams(QVariantMap());
+}
+
+bool IntegratedDemoController::buildShapeTemplateV2FromCurrentModelRoiWithParams(const QVariantMap& params)
+{
+    if (!m_display) {
+        setStatus(QStringLiteral("Display not ready"));
+        return false;
+    }
+    if (m_image.isNull()) {
+        m_shapeMatchDiagnostics = QStringLiteral("ShapeMatchV2 build failed: image not ready");
+        setStatus(m_shapeMatchDiagnostics);
+        return false;
+    }
+
+    const QRectF roiF = m_display->modelRoi();
+    const QRect roi = normalizedImageRect(roiF.x(), roiF.y(), roiF.width(), roiF.height(), m_image.size());
+    if (roi.width() < 16 || roi.height() < 16) {
+        m_shapeMatchDiagnostics = QStringLiteral("ShapeMatchV2 build failed: ROI is too small");
+        setStatus(m_shapeMatchDiagnostics);
+        return false;
+    }
+
+    const cv::Mat gray0 = grayQImageToMat(m_image);
+    if (gray0.empty()) {
+        m_shapeMatchDiagnostics = QStringLiteral("ShapeMatchV2 build failed: input image must already be 8-bit grayscale");
+        setStatus(m_shapeMatchDiagnostics);
+        return false;
+    }
+
+    const VisionTools::Matching::ShapeMatchV2::Options options = uiShapeMatchV2Options(params);
+    VisionTools::Matching::ShapeMatchV2::Detector detector(options);
+    const cv::Mat templateImage = gray0(cv::Rect(roi.x(), roi.y(), roi.width(), roi.height())).clone();
+    const cv::Mat rawTemplateMask = buildShapeMatchV2ForegroundMask(templateImage, params);
+    const ShapeMatchV2Region largestRegion = largestShapeMatchV2Region(rawTemplateMask);
+    const cv::Mat templateMask = largestRegion.valid ? largestRegion.mask : rawTemplateMask;
+    QElapsedTimer timer;
+    timer.start();
+    const int templateId = detector.addTemplate(templateImage, templateMask);
+    const qint64 elapsedMs = timer.elapsed();
+    const bool ok = templateId >= 0 && !detector.templates().empty() && detector.templates().front().valid;
+    if (ok) {
+        m_shapeMatchV2Detector = detector;
+        m_shapeTemplateV2Roi = roi;
+    } else {
+        m_shapeMatchV2Detector.clear();
+        m_shapeTemplateV2Roi = {};
+    }
+
+    QStringList lines;
+    lines << QStringLiteral("ShapeMatchV2 Template");
+    lines << QStringLiteral("ok=%1").arg(ok ? QStringLiteral("true") : QStringLiteral("false"));
+    lines << QStringLiteral("elapsedMs=%1").arg(elapsedMs);
+    lines << QStringLiteral("roi=(%1,%2,%3,%4)").arg(roi.x()).arg(roi.y()).arg(roi.width()).arg(roi.height());
+    lines << QStringLiteral("features=%1").arg(ok ? static_cast<int>(m_shapeMatchV2Detector.templates().front().features.size()) : 0);
+    lines << QStringLiteral("numFeatures=%1 weak=%2 strong=%3 stride=%4 spreadT=%5 threshold=%6")
+                 .arg(options.numFeatures)
+                 .arg(options.weakThreshold)
+                 .arg(options.strongThreshold)
+                 .arg(options.stride)
+                 .arg(options.spreadT)
+                 .arg(options.similarityThreshold, 0, 'f', 1);
+    lines << QStringLiteral("foregroundMaskNonZero=%1 largestArea=%2 largestContourPoints=%3")
+                 .arg(rawTemplateMask.empty() ? 0 : cv::countNonZero(rawTemplateMask))
+                 .arg(largestRegion.area)
+                 .arg(static_cast<int>(largestRegion.contour.size()));
+    if (ok) {
+        const auto& templ = m_shapeMatchV2Detector.templates().front();
+        lines << QStringLiteral("featureTl=(%1,%2) featureSize=(%3,%4)")
+                     .arg(templ.tl.x)
+                     .arg(templ.tl.y)
+                     .arg(templ.width)
+                     .arg(templ.height);
+    }
+    m_shapeMatchDiagnostics = lines.join(QLatin1Char('\n'));
+
+    if (m_display) {
+        const QString toolId = QString::fromLatin1(shapeMatchV2ToolId);
+        m_display->clearToolGraphics(toolId);
+        m_display->clearOverlayData(toolId);
+        m_display->addToolRect(toolId,
+                               QStringLiteral("shape_match_v2_template_roi"),
+                               roi.x(),
+                               roi.y(),
+                               roi.width(),
+                               roi.height(),
+                               60,
+                               180,
+                               255);
+        if (ok) {
+            const auto& templ = m_shapeMatchV2Detector.templates().front();
+            addShapeMatchV2ContourOverlay(m_display,
+                                          toolId,
+                                          largestRegion.contour,
+                                          QPointF(roi.x(), roi.y()));
+            if (largestRegion.valid && largestRegion.bbox.width > 0 && largestRegion.bbox.height > 0) {
+                m_display->addToolRect(toolId,
+                                       QStringLiteral("shape_match_v2_largest_region_bbox"),
+                                       roi.x() + largestRegion.bbox.x,
+                                       roi.y() + largestRegion.bbox.y,
+                                       largestRegion.bbox.width,
+                                       largestRegion.bbox.height,
+                                       255,
+                                       190,
+                                       40);
+            }
+            m_display->addToolRect(toolId,
+                                   QStringLiteral("shape_match_v2_feature_bbox"),
+                                   roi.x() + templ.tl.x,
+                                   roi.y() + templ.tl.y,
+                                   templ.width,
+                                   templ.height,
+                                   80,
+                                   220,
+                                   120);
+            const int maxOverlayFeatures = std::min<int>(static_cast<int>(templ.features.size()), 256);
+            for (int i = 0; i < maxOverlayFeatures; ++i) {
+                const auto& feature = templ.features[static_cast<size_t>(i)];
+                m_display->addToolPointMarker(toolId,
+                                              QStringLiteral("shape_match_v2_feature_%1").arg(i),
+                                              roi.x() + templ.tl.x + feature.x,
+                                              roi.y() + templ.tl.y + feature.y,
+                                              80,
+                                              220,
+                                              120,
+                                              5.0);
+            }
+        }
+        m_display->addToolStatusText(toolId,
+                                     roi.x(),
+                                     roi.y() - 24.0,
+                                     ok ? QStringLiteral("ShapeMatchV2 Template OK features=%1")
+                                              .arg(static_cast<int>(m_shapeMatchV2Detector.templates().front().features.size()))
+                                        : QStringLiteral("ShapeMatchV2 Template failed"),
+                                     ok);
+    }
+
+    setStatus(ok ? QStringLiteral("ShapeMatchV2 template built: %1 features")
+                       .arg(static_cast<int>(m_shapeMatchV2Detector.templates().front().features.size()))
+                 : QStringLiteral("ShapeMatchV2 template build failed"));
+    return ok;
+}
+
+QVariantMap IntegratedDemoController::runCoarseShapeMatchV2()
+{
+    return runCoarseShapeMatchV2WithParams(QVariantMap());
+}
+
+QVariantMap IntegratedDemoController::runCoarseShapeMatchV2WithParams(const QVariantMap& params)
+{
+    QVariantMap output;
+    if (m_image.isNull()) {
+        m_shapeMatchDiagnostics = QStringLiteral("ShapeMatchV2 coarse match failed: image not ready");
+        setStatus(m_shapeMatchDiagnostics);
+        output.insert(QStringLiteral("ok"), false);
+        output.insert(QStringLiteral("message"), m_shapeMatchDiagnostics);
+        return output;
+    }
+    if (m_shapeMatchV2Detector.templates().empty() || !m_shapeMatchV2Detector.templates().front().valid) {
+        m_shapeMatchDiagnostics = QStringLiteral("ShapeMatchV2 coarse match failed: build model v2 first");
+        setStatus(m_shapeMatchDiagnostics);
+        output.insert(QStringLiteral("ok"), false);
+        output.insert(QStringLiteral("message"), m_shapeMatchDiagnostics);
+        return output;
+    }
+
+    const cv::Mat gray0 = grayQImageToMat(m_image);
+    if (gray0.empty()) {
+        m_shapeMatchDiagnostics = QStringLiteral("ShapeMatchV2 coarse match failed: input image must already be 8-bit grayscale");
+        setStatus(m_shapeMatchDiagnostics);
+        output.insert(QStringLiteral("ok"), false);
+        output.insert(QStringLiteral("message"), m_shapeMatchDiagnostics);
+        return output;
+    }
+
+    VisionTools::Matching::ShapeMatchV2::Options options = uiShapeMatchV2Options(params);
+    m_shapeMatchV2Detector.setOptions(options);
+    QElapsedTimer timer;
+    timer.start();
+    const VisionTools::Matching::ShapeMatchV2::Result result = m_shapeMatchV2Detector.match(gray0);
+    const qint64 elapsedMs = timer.elapsed();
+    const auto& templ = m_shapeMatchV2Detector.templates().front();
+
+    QStringList lines;
+    lines << QStringLiteral("ShapeMatchV2 Coarse Match");
+    lines << QStringLiteral("ok=%1").arg(result.ok ? QStringLiteral("true") : QStringLiteral("false"));
+    lines << QStringLiteral("message=%1").arg(QString::fromStdString(result.message));
+    lines << QStringLiteral("elapsedMs=%1 detectorElapsedMs=%2").arg(elapsedMs).arg(result.elapsedMs, 0, 'f', 3);
+    lines << QStringLiteral("matches=%1 threshold=%2 stride=%3 spreadT=%4")
+                 .arg(static_cast<int>(result.matches.size()))
+                 .arg(options.similarityThreshold, 0, 'f', 1)
+                 .arg(options.stride)
+                 .arg(options.spreadT);
+    lines << QStringLiteral("templateFeatureTl=(%1,%2) featureSize=(%3,%4)")
+                 .arg(templ.tl.x)
+                 .arg(templ.tl.y)
+                 .arg(templ.width)
+                 .arg(templ.height);
+
+    if (m_display) {
+        const QString toolId = QString::fromLatin1(shapeMatchV2ToolId);
+        m_display->clearToolGraphics(toolId);
+        const int maxOverlayMatches = std::min<int>(static_cast<int>(result.matches.size()), 100);
+        for (int i = 0; i < maxOverlayMatches; ++i) {
+            const auto& match = result.matches[static_cast<size_t>(i)];
+            const double centerX = match.position.x + templ.width * 0.5;
+            const double centerY = match.position.y + templ.height * 0.5;
+            m_display->addToolPointMarker(toolId,
+                                          QStringLiteral("shape_match_v2_match_center_%1").arg(i),
+                                          centerX,
+                                          centerY,
+                                          80,
+                                          220,
+                                          120,
+                                          16.0);
+            m_display->addToolRect(toolId,
+                                   QStringLiteral("shape_match_v2_match_feature_bbox_%1").arg(i),
+                                   match.position.x,
+                                   match.position.y,
+                                   templ.width,
+                                   templ.height,
+                                   80,
+                                   220,
+                                   120);
+            m_display->addToolStatusText(toolId,
+                                         match.position.x,
+                                         std::max(0, match.position.y - 18),
+                                         QStringLiteral("V2 %1 score=%2").arg(i).arg(match.similarity, 0, 'f', 1),
+                                         true);
+        }
+    }
+
+    QJsonObject report;
+    report.insert(QStringLiteral("type"), QStringLiteral("ShapeMatchV2CoarseMatchReport"));
+    report.insert(QStringLiteral("timestamp"), QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
+    report.insert(QStringLiteral("ok"), result.ok);
+    report.insert(QStringLiteral("message"), QString::fromStdString(result.message));
+    report.insert(QStringLiteral("elapsedMs"), elapsedMs);
+    report.insert(QStringLiteral("detectorElapsedMs"), result.elapsedMs);
+    report.insert(QStringLiteral("matchCount"), static_cast<int>(result.matches.size()));
+    report.insert(QStringLiteral("templateRoi"), rectToJson(m_shapeTemplateV2Roi));
+    report.insert(QStringLiteral("template"), templ.toJson());
+    QJsonObject optionJson;
+    optionJson.insert(QStringLiteral("numFeatures"), options.numFeatures);
+    optionJson.insert(QStringLiteral("weakThreshold"), options.weakThreshold);
+    optionJson.insert(QStringLiteral("strongThreshold"), options.strongThreshold);
+    optionJson.insert(QStringLiteral("nmsKernelSize"), options.nmsKernelSize);
+    optionJson.insert(QStringLiteral("spreadT"), options.spreadT);
+    optionJson.insert(QStringLiteral("minFeatureDistance"), options.minFeatureDistance);
+    optionJson.insert(QStringLiteral("stride"), options.stride);
+    optionJson.insert(QStringLiteral("similarityThreshold"), options.similarityThreshold);
+    report.insert(QStringLiteral("options"), optionJson);
+    QJsonArray matches;
+    for (const auto& match : result.matches) {
+        QJsonObject item = match.toJson();
+        item.insert(QStringLiteral("featureCenterX"), match.position.x + templ.width * 0.5);
+        item.insert(QStringLiteral("featureCenterY"), match.position.y + templ.height * 0.5);
+        item.insert(QStringLiteral("fullTemplateTopLeftX"), match.position.x - templ.tl.x);
+        item.insert(QStringLiteral("fullTemplateTopLeftY"), match.position.y - templ.tl.y);
+        matches.append(item);
+    }
+    report.insert(QStringLiteral("matches"), matches);
+    const QString reportPath = defaultShapeMatchV2ReportPath();
+    QString reportError;
+    const bool reportSaved = saveJsonObject(reportPath, report, &reportError);
+    lines << (reportSaved ? QStringLiteral("report=%1").arg(reportPath)
+                          : QStringLiteral("report save failed=%1").arg(reportError));
+    m_shapeMatchDiagnostics = lines.join(QLatin1Char('\n'));
+
+    output.insert(QStringLiteral("ok"), result.ok);
+    output.insert(QStringLiteral("message"), QString::fromStdString(result.message));
+    output.insert(QStringLiteral("matches"), static_cast<int>(result.matches.size()));
+    output.insert(QStringLiteral("reportSaved"), reportSaved);
+    output.insert(QStringLiteral("reportPath"), reportPath);
+    setStatus(result.ok ? QStringLiteral("ShapeMatchV2 coarse match: %1 matches, report saved: %2")
+                              .arg(static_cast<int>(result.matches.size()))
+                              .arg(reportPath)
+                        : QStringLiteral("ShapeMatchV2 coarse match failed: %1").arg(QString::fromStdString(result.message)));
+    return output;
+}
+
 QString IntegratedDemoController::lastShapeMatchDiagnostics() const
 {
     return m_shapeMatchDiagnostics;
@@ -2613,6 +4461,9 @@ void IntegratedDemoController::clearShapeMatchGraphics()
 {
     if (m_display) {
         m_display->clearToolGraphics(QString::fromLatin1(shapeMatchToolId));
+        m_display->clearToolGraphics(QString::fromLatin1(shapeMatchV2ToolId));
+        m_display->clearOverlayData(QString::fromLatin1(shapeMatchToolId));
+        m_display->clearOverlayData(QString::fromLatin1(shapeMatchV2ToolId));
     }
     m_shapeMatchDiagnostics.clear();
     setStatus(QStringLiteral("Shape match graphics cleared"));

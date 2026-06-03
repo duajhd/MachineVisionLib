@@ -150,8 +150,160 @@ struct VISIONTOOLS_API RotatedTemplateLut
 
 struct VISIONTOOLS_API ChamferTemplateCache
 {
-    double angleStepDeg = 10.0;
+    double angleStepDeg = 1.0;
     std::vector<RotatedTemplateLut> rotations;
+    bool valid = false;
+
+    void clear();
+    QJsonObject toJson() const;
+};
+
+struct VISIONTOOLS_API TemplateVoteFeature
+{
+    int id = -1;
+    cv::Point2f q0;
+    cv::Point2f normal;
+    cv::Point2f tangent;
+    double orientationDeg = 0.0;
+    int orientationBin = -1;
+    float weight = 1.0f;
+    float informationScore = 0.0f;
+    float curvature = 0.0f;
+    float cornerness = 0.0f;
+    float gradMag = 0.0f;
+    float contrast = 0.0f;
+    int polarity = 0;
+    bool hasPolarity = false;
+    int contourId = -1;
+    int contourIndex = -1;
+    bool valid = false;
+};
+
+struct VISIONTOOLS_API TemplateVoteModel
+{
+    std::vector<TemplateVoteFeature> features;
+    std::vector<std::vector<int>> orientationBins;
+    int orientationBinCount = 36;
+    double orientationBinSizeDeg = 10.0;
+    double totalWeight = 0.0;
+    Rectangle2f templateRect2;
+    bool valid = false;
+
+    void clear();
+    QJsonObject toJson() const;
+};
+
+struct VISIONTOOLS_API LineModTemplateFeature
+{
+    cv::Point2f p0;
+    cv::Point2f normal;
+    cv::Point2f tangent;
+    int orientationBin = -1;
+    float weight = 1.0f;
+    float informationScore = 0.0f;
+    int polarity = 0;
+    bool hasPolarity = false;
+    int contourId = -1;
+    int contourIndex = -1;
+    int sourcePointIndex = -1;
+    bool valid = false;
+};
+
+struct VISIONTOOLS_API LineModTemplateLut
+{
+    double angleDeg = 0.0;
+    std::vector<LineModTemplateFeature> features;
+    cv::Rect2f bbox0;
+    double totalWeight = 0.0;
+    bool valid = false;
+};
+
+struct VISIONTOOLS_API LineModTemplateCache
+{
+    double angleStepDeg = 1.0;
+    int orientationBinCount = 16;
+    std::vector<LineModTemplateLut> rotations;
+    bool valid = false;
+
+    void clear();
+    QJsonObject toJson() const;
+};
+
+struct VISIONTOOLS_API SoftLineModFeature0
+{
+    cv::Point2f p0;
+    cv::Point2f normal;
+    cv::Point2f tangent;
+    double preciseOrientationDeg = 0.0;
+    int orientationBin = -1;
+    float weight = 1.0f;
+    float informationScore = 0.0f;
+    float gradMag = 0.0f;
+    float contrast = 0.0f;
+    float curvature = 0.0f;
+    float cornerness = 0.0f;
+    int polarity = 0;
+    bool hasPolarity = false;
+    int contourId = -1;
+    int contourIndex = -1;
+    int sourcePointIndex = -1;
+    bool valid = false;
+};
+
+struct VISIONTOOLS_API SoftLineModAngleTemplate0
+{
+    double angleDeg = 0.0;
+    std::vector<SoftLineModFeature0> features;
+    cv::Rect2f bbox0;
+    double totalWeight = 0.0;
+    bool valid = false;
+};
+
+struct VISIONTOOLS_API SoftLineMod360TemplateCache
+{
+    int angleCount = 360;
+    double angleStepDeg = 1.0;
+    std::vector<SoftLineModAngleTemplate0> angles;
+    bool valid = false;
+
+    void clear();
+    QJsonObject toJson() const;
+};
+
+struct VISIONTOOLS_API RTableOffset
+{
+    int dx = 0;
+    int dy = 0;
+    float weight = 1.0f;
+    float informationScore = 0.0f;
+    cv::Point2f normal;
+    cv::Point2f tangent;
+    int sourcePointIndex = -1;
+    int contourId = -1;
+    bool valid = false;
+};
+
+struct VISIONTOOLS_API RTableBinLayer
+{
+    std::vector<RTableOffset> offsets;
+    double totalWeight = 0.0;
+};
+
+struct VISIONTOOLS_API RTableAngleLayer
+{
+    double angleDeg = 0.0;
+    std::vector<RTableBinLayer> bins;
+    cv::Rect offsetBBox;
+    double totalWeight = 0.0;
+    bool valid = false;
+};
+
+struct VISIONTOOLS_API LayeredRTableTemplateCache
+{
+    double angleStepDeg = 5.0;
+    int angleLayerCount = 72;
+    int orientationBinCount = 36;
+    std::vector<RTableAngleLayer> layers;
     bool valid = false;
 
     void clear();
@@ -168,10 +320,12 @@ struct VISIONTOOLS_API ShapePoint
     int polarity = 0;
     float curvature = 0.0f;
     float cornerness = 0.0f;
+    int curvatureSign = 0;
     int contourId = -1;
     int contourIndex = -1;
     float arcLength = 0.0f;
     float reliability = 1.0f;
+    float informationScore = 0.0f;
     float weight = 1.0f;
 
     bool isValid() const;
@@ -199,7 +353,11 @@ struct VISIONTOOLS_API TemplateModel
     std::vector<float> curvatureHist;
     TemplateContourModel contourModel;
     RTableModel rTable;
+    TemplateVoteModel voteModel;
     ChamferTemplateCache chamferCache;
+    LineModTemplateCache lineModCache;
+    SoftLineMod360TemplateCache softLineMod360Cache;
+    LayeredRTableTemplateCache layeredRTable;
     bool valid = false;
 
     void clear();
@@ -259,6 +417,36 @@ struct VISIONTOOLS_API Candidate
     double chamferL2MeanDistance = 0.0;
     int chamferL2AngleIndex = -1;
     bool hasChamferL2Pose = false;
+    Pose2D lineModPoseL2;
+    Pose2D lineModPose0;
+    double lineModScore = 0.0;
+    double lineModNormalScore = 0.0;
+    double lineModMirrorScore = 0.0;
+    double lineModMirrorSeparation = 0.0;
+    int lineModAngleIndex = -1;
+    bool hasLineModPose = false;
+    bool lineModMirrorRejected = false;
+    Pose2D softLineModPoseL2;
+    Pose2D softLineModPose0;
+    double softLineModScore = 0.0;
+    double softLineModNormalScore = 0.0;
+    double softLineModMirrorScore = 0.0;
+    double softLineModMirrorSeparation = 0.0;
+    double softLineModNormalToMirrorRatio = 0.0;
+    int softLineModAngleIndex = -1;
+    bool hasSoftLineModPose = false;
+    bool softLineModMirrorRejected = false;
+    Pose2D contourVotePose0;
+    bool hasContourVotePose = false;
+    double contourVoteScore = 0.0;
+    double contourVoteSupportRatio = 0.0;
+    double contourVoteDistanceScore = 0.0;
+    double contourVoteNormalScore = 0.0;
+    double contourVoteMirrorScore = 0.0;
+    Pose2D rtableVotePose0;
+    bool hasRTableVotePose = false;
+    double rtableVoteScore = 0.0;
+    double rtableVoteSupportRatio = 0.0;
     Pose2D refinedPose0;
     Pose2D edgeIntersectionPose0;
     cv::Point2f edgeIntersectionCenterL2;

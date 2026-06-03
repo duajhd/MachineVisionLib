@@ -46,6 +46,13 @@ enum class CoarseCandidateMode
     ContourCoarseMatcher
 };
 
+enum class Level2ResponseMode
+{
+    OrientedChamfer,
+    LineModOrientationResponse,
+    SoftLineMod360
+};
+
 struct VISIONTOOLS_API EdgeExtractParam
 {
     double gaussianSigma = 1.0;
@@ -208,6 +215,7 @@ struct VISIONTOOLS_API ContourCoarseMatcherParam
     int descriptorDilateRadius = 1;
     bool rasterizeContourLines = true;
 
+    Level2ResponseMode level2ResponseMode = Level2ResponseMode::LineModOrientationResponse;
     bool enableDebug = true;
 
     void normalize();

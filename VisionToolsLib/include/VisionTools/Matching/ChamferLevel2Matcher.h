@@ -23,7 +23,7 @@ struct ChamferLevel2Options
 {
     bool enabled = true;
     bool usePrecomputedTemplateRotations = true;
-    double angleStepDeg = 10.0;
+    double angleStepDeg = 1.0;
     double gaussianSigma = 0.8;
     double cannyLow = 10.0;
     double cannyHigh = 30.0;
@@ -223,7 +223,7 @@ private:
 
 VISIONTOOLS_API ChamferTemplateCache buildChamferTemplateCache(const TemplateModel& model,
                                                                int maxTemplatePoints,
-                                                               double angleStepDeg = 10.0);
+                                                               double angleStepDeg = 1.0);
 VISIONTOOLS_API ChamferRowResponse evaluateChamferRowScalar(const cv::Mat& distanceMap32f,
                                                             const ChamferTemplateL2& tmpl,
                                                             int centerY,

@@ -98,6 +98,22 @@ CoarseCandidateMode coarseCandidateModeFromInt(int value)
     return CoarseCandidateMode::ContourCoarseMatcher;
 }
 
+int level2ResponseModeToInt(Level2ResponseMode mode)
+{
+    return static_cast<int>(mode);
+}
+
+Level2ResponseMode level2ResponseModeFromInt(int value)
+{
+    if (value == static_cast<int>(Level2ResponseMode::OrientedChamfer)) {
+        return Level2ResponseMode::OrientedChamfer;
+    }
+    if (value == static_cast<int>(Level2ResponseMode::LineModOrientationResponse)) {
+        return Level2ResponseMode::LineModOrientationResponse;
+    }
+    return Level2ResponseMode::LineModOrientationResponse;
+}
+
 bool validRange(double minValue, double maxValue)
 {
     return std::isfinite(minValue) && std::isfinite(maxValue) && minValue <= maxValue;
@@ -607,6 +623,7 @@ QJsonObject ContourCoarseMatcherParam::toJson() const
         {QStringLiteral("descriptorHeight"), descriptorHeight},
         {QStringLiteral("descriptorDilateRadius"), descriptorDilateRadius},
         {QStringLiteral("rasterizeContourLines"), rasterizeContourLines},
+        {QStringLiteral("level2ResponseMode"), level2ResponseModeToInt(level2ResponseMode)},
         {QStringLiteral("enableDebug"), enableDebug}
     };
 }
@@ -640,6 +657,7 @@ ContourCoarseMatcherParam ContourCoarseMatcherParam::fromJson(const QJsonObject&
     params.descriptorHeight = jsonInt(object, QStringLiteral("descriptorHeight"), params.descriptorHeight);
     params.descriptorDilateRadius = jsonInt(object, QStringLiteral("descriptorDilateRadius"), params.descriptorDilateRadius);
     params.rasterizeContourLines = jsonBool(object, QStringLiteral("rasterizeContourLines"), params.rasterizeContourLines);
+    params.level2ResponseMode = level2ResponseModeFromInt(jsonInt(object, QStringLiteral("level2ResponseMode"), level2ResponseModeToInt(params.level2ResponseMode)));
     params.enableDebug = jsonBool(object, QStringLiteral("enableDebug"), params.enableDebug);
     params.normalize();
     return params;

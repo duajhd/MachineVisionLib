@@ -47,6 +47,11 @@ Window {
                 }
 
                 Button {
+                    text: "Load GT"
+                    onClicked: groundTruthFileDialog.open()
+                }
+
+                Button {
                     text: "Reset Image"
                     onClicked: integratedController.resetImage()
                 }
@@ -62,8 +67,18 @@ Window {
                 }
 
                 Button {
+                    text: "Build Model V2"
+                    onClicked: integratedController.buildShapeTemplateV2FromCurrentModelRoiWithParams(shapeTemplateParams())
+                }
+
+                Button {
                     text: "Run Coarse Match"
                     onClicked: integratedController.runCoarseShapeMatchWithParams(shapeTemplateParams())
+                }
+
+                Button {
+                    text: "Run Coarse Match V2"
+                    onClicked: integratedController.runCoarseShapeMatchV2WithParams(shapeTemplateParams())
                 }
 
                 Button {
@@ -72,7 +87,7 @@ Window {
                 }
 
                 Label {
-                    width: parent.width - 650
+                    width: parent.width - 1030
                     height: parent.height
                     verticalAlignment: Text.AlignVCenter
                     elide: Text.ElideRight
@@ -254,5 +269,12 @@ Window {
         title: "Load image"
         nameFilters: ["Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)", "All files (*)"]
         onAccepted: integratedController.loadImage(selectedFile)
+    }
+
+    FileDialog {
+        id: groundTruthFileDialog
+        title: "Load ground truth"
+        nameFilters: ["Ground Truth (*.json)", "All files (*)"]
+        onAccepted: integratedController.loadShapeGroundTruth(selectedFile)
     }
 }

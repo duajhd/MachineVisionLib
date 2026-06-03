@@ -1,6 +1,7 @@
 #include "VisionTools/Matching/ContourCoarseMatcher.h"
 
 #include "VisionTools/Matching/ChamferLevel2Matcher.h"
+#include "VisionTools/Matching/LineModLevel2Matcher.h"
 #include "VisionTools/Matching/ShapeMatchGeometry.h"
 
 #include <QElapsedTimer>
@@ -439,25 +440,48 @@ ContourCoarseResult ContourCoarseMatcher::match(const TemplateModel& templateMod
     preprocess.pyramid.gray2 = gray2;
     preprocess.pyramid.geometry = geometry;
     preprocess.level2.edgeBinary2 = edgeBinary2;
-    ChamferLevel2Options chamferOptions;
-    ChamferLevel2Result chamfer = ChamferLevel2Matcher(params).match(templateModel, preprocess, candidates, chamferOptions);
-    result.candidatesWithChamferPose = std::move(chamfer.candidatesWithChamferPose);
-    result.rejectedCandidates = std::move(chamfer.rejectedCandidates);
-    result.chamferL2CandidateData = std::move(chamfer.candidateData);
-    result.chamferL2Profile = std::move(chamfer.profile);
-    if (!result.candidatesWithChamferPose.empty()) {
-        result.message = "ok";
-    } else if (!result.message.empty()) {
-        result.message += "; ";
-        result.message += chamfer.message;
+    if (params.contourCoarse.level2ResponseMode == Level2ResponseMode::LineModOrientationResponse
+        || params.contourCoarse.level2ResponseMode == Level2ResponseMode::SoftLineMod360) {
+        LineModLevel2Options lineModOptions;
+        LineModLevel2Result lineMod = LineModLevel2Matcher(params).match(templateModel, preprocess, candidates, lineModOptions);
+        result.candidatesWithLineModPose = std::move(lineMod.candidatesWithLineModPose);
+        result.rejectedCandidates = std::move(lineMod.rejectedCandidates);
+        result.lineModL2CandidateData = std::move(lineMod.candidateData);
+        result.lineModL2Profile = std::move(lineMod.profile);
+        if (!result.candidatesWithLineModPose.empty()) {
+            result.message = "ok";
+        } else if (!result.message.empty()) {
+            result.message += "; ";
+            result.message += lineMod.message;
+        } else {
+            result.message = lineMod.message;
+        }
+        result.message += QStringLiteral("; lineModInput=%1 skippedSmall=%2 skippedDuplicate=%3")
+                              .arg(static_cast<int>(candidates.size()))
+                              .arg(skippedSmallForChamfer)
+                              .arg(skippedDuplicateForChamfer)
+                              .toStdString();
     } else {
-        result.message = chamfer.message;
+        ChamferLevel2Options chamferOptions;
+        ChamferLevel2Result chamfer = ChamferLevel2Matcher(params).match(templateModel, preprocess, candidates, chamferOptions);
+        result.candidatesWithChamferPose = std::move(chamfer.candidatesWithChamferPose);
+        result.rejectedCandidates = std::move(chamfer.rejectedCandidates);
+        result.chamferL2CandidateData = std::move(chamfer.candidateData);
+        result.chamferL2Profile = std::move(chamfer.profile);
+        if (!result.candidatesWithChamferPose.empty()) {
+            result.message = "ok";
+        } else if (!result.message.empty()) {
+            result.message += "; ";
+            result.message += chamfer.message;
+        } else {
+            result.message = chamfer.message;
+        }
+        result.message += QStringLiteral("; chamferInput=%1 skippedSmall=%2 skippedDuplicate=%3")
+                              .arg(static_cast<int>(candidates.size()))
+                              .arg(skippedSmallForChamfer)
+                              .arg(skippedDuplicateForChamfer)
+                              .toStdString();
     }
-    result.message += QStringLiteral("; chamferInput=%1 skippedSmall=%2 skippedDuplicate=%3")
-                          .arg(static_cast<int>(candidates.size()))
-                          .arg(skippedSmallForChamfer)
-                          .arg(skippedDuplicateForChamfer)
-                          .toStdString();
     return result;
 }
 

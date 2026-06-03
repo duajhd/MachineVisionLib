@@ -2,8 +2,10 @@
 
 #include "VisionTools/Matching/ChamferLevel2Matcher.h"
 #include "VisionTools/Matching/ImagePreprocessor.h"
+#include "VisionTools/Matching/LineModLevel2Matcher.h"
 #include "VisionTools/Matching/ShapeMatchParams.h"
 #include "VisionTools/Matching/ShapeMatchTypes.h"
+#include "VisionTools/Matching/SoftLineMod360Matcher.h"
 #include "VisionTools/VisionTools_global.h"
 
 #include <QString>
@@ -43,8 +45,14 @@ struct VISIONTOOLS_API ContourRectangleResult
     std::vector<ContourRectangle> acceptedRectangles;
     std::vector<ContourRectangle> rejectedRectangles;
     std::vector<Candidate> candidatesWithVotePose;
+    std::vector<Candidate> candidatesWithLineModPose;
+    std::vector<Candidate> candidatesWithSoftLineModPose;
     std::vector<Candidate> candidatesWithChamferPose;
     std::vector<Candidate> rejectedCandidates;
+    std::vector<LineModL2CandidateData> lineModL2CandidateData;
+    LineModLevel2Profile lineModL2Profile;
+    std::vector<SoftLineMod360CandidateData> softLineMod360CandidateData;
+    SoftLineMod360Profile softLineMod360Profile;
     std::vector<ChamferL2CandidateData> chamferL2CandidateData;
     ChamferLevel2Profile chamferL2Profile;
 

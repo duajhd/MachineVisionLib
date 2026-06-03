@@ -54,11 +54,15 @@ add_library(VisionTools SHARED
     include/VisionTools/Matching/ContourCoarseMatcher.h
     include/VisionTools/Matching/ContourDescriptor.h
     include/VisionTools/Matching/EdgeIntersectionPoseEstimator.h
+    include/VisionTools/Matching/FullResContourRTableVoter.h
     include/VisionTools/Matching/ImagePyramid.h
     include/VisionTools/Matching/ImagePreprocessor.h
+    include/VisionTools/Matching/LayeredRTableVoteMatcher.h
+    include/VisionTools/Matching/LineModLevel2Matcher.h
     include/VisionTools/Matching/MatchFinalizer.h
     include/VisionTools/Matching/NormalizedContourSequenceMatcher.h
     include/VisionTools/Matching/PoseRefiner.h
+    include/VisionTools/Matching/PyramidShapeMatcher.h
     include/VisionTools/Matching/RTablePoseVoter.h
     include/VisionTools/Matching/ResponseMatcher.h
     include/VisionTools/Matching/GrayTemplate.h
@@ -70,8 +74,10 @@ add_library(VisionTools SHARED
     include/VisionTools/Matching/ShapeMatchParams.h
     include/VisionTools/Matching/ShapeMatcher.h
     include/VisionTools/Matching/ShapeMatchImageUtils.h
+    include/VisionTools/Matching/ShapeMatchV2.h
     include/VisionTools/Matching/ShapeMatchSelfTest.h
     include/VisionTools/Matching/ShapeMatchTypes.h
+    include/VisionTools/Matching/SoftLineMod360Matcher.h
     include/VisionTools/Matching/RoiEdgeExtractor.h
     include/VisionTools/Matching/TemplateBuilder.h
     src/Backend/OpenCvBackend.cpp
@@ -94,14 +100,18 @@ add_library(VisionTools SHARED
     src/Matching/ContourCoarseMatcher.cpp
     src/Matching/ContourDescriptor.cpp
     src/Matching/EdgeIntersectionPoseEstimator.cpp
+    src/Matching/FullResContourRTableVoter.cpp
     src/Matching/ImagePyramid.cpp
     src/Matching/ImagePreprocessor.cpp
     src/Matching/ImagePreprocessorSelfTest.cpp
+    src/Matching/LayeredRTableVoteMatcher.cpp
+    src/Matching/LineModLevel2Matcher.cpp
     src/Matching/MatchFinalizer.cpp
     src/Matching/MatchFinalizerSelfTest.cpp
     src/Matching/NormalizedContourSequenceMatcher.cpp
     src/Matching/PoseRefiner.cpp
     src/Matching/PoseRefinerSelfTest.cpp
+    src/Matching/PyramidShapeMatcher.cpp
     src/Matching/RTablePoseVoter.cpp
     src/Matching/ResponseMatcher.cpp
     src/Matching/ResponseMatcherSelfTest.cpp
@@ -115,8 +125,10 @@ add_library(VisionTools SHARED
     src/Matching/ShapeMatchParams.cpp
     src/Matching/ShapeMatcher.cpp
     src/Matching/ShapeMatchImageUtils.cpp
+    src/Matching/ShapeMatchV2.cpp
     src/Matching/ShapeMatchSelfTest.cpp
     src/Matching/ShapeMatchTypes.cpp
+    src/Matching/SoftLineMod360Matcher.cpp
     src/Matching/RoiEdgeExtractor.cpp
     src/Matching/RoiEdgeExtractorSelfTest.cpp
     src/Matching/TemplateBuilder.cpp
@@ -229,6 +241,46 @@ if(VISIONTOOLS_BUILD_TESTS)
         PRIVATE VisionTools
     )
     add_test(NAME ChamferLevel2MatcherSelfTest COMMAND ChamferLevel2MatcherSelfTest)
+
+    add_executable(LineModLevel2MatcherSelfTest
+        tests/LineModLevel2MatcherSelfTest.cpp
+    )
+    target_link_libraries(LineModLevel2MatcherSelfTest
+        PRIVATE VisionTools
+    )
+    add_test(NAME LineModLevel2MatcherSelfTest COMMAND LineModLevel2MatcherSelfTest)
+
+    add_executable(SoftLineMod360MatcherSelfTest
+        tests/SoftLineMod360MatcherSelfTest.cpp
+    )
+    target_link_libraries(SoftLineMod360MatcherSelfTest
+        PRIVATE VisionTools
+    )
+    add_test(NAME SoftLineMod360MatcherSelfTest COMMAND SoftLineMod360MatcherSelfTest)
+
+    add_executable(FullResContourRTableVoterSelfTest
+        tests/FullResContourRTableVoterSelfTest.cpp
+    )
+    target_link_libraries(FullResContourRTableVoterSelfTest
+        PRIVATE VisionTools
+    )
+    add_test(NAME FullResContourRTableVoterSelfTest COMMAND FullResContourRTableVoterSelfTest)
+
+    add_executable(LayeredRTableVoteMatcherSelfTest
+        tests/LayeredRTableVoteMatcherSelfTest.cpp
+    )
+    target_link_libraries(LayeredRTableVoteMatcherSelfTest
+        PRIVATE VisionTools
+    )
+    add_test(NAME LayeredRTableVoteMatcherSelfTest COMMAND LayeredRTableVoteMatcherSelfTest)
+
+    add_executable(ShapeMatchV2SelfTest
+        tests/ShapeMatchV2SelfTest.cpp
+    )
+    target_link_libraries(ShapeMatchV2SelfTest
+        PRIVATE VisionTools
+    )
+    add_test(NAME ShapeMatchV2SelfTest COMMAND ShapeMatchV2SelfTest)
 
     add_executable(RTablePoseVoterSelfTest
         tests/RTablePoseVoterSelfTest.cpp

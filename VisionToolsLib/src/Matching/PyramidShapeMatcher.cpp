@@ -1,0 +1,706 @@
+#include "VisionTools/Matching/PyramidShapeMatcher.h"
+
+#include "VisionTools/Matching/ShapeMatchGeometry.h"
+
+#include <QElapsedTimer>
+
+#include <opencv2/imgproc.hpp>
+#include <opencv2/core/utility.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace VisionTools::Matching::ShapeMatch {
+namespace {
+
+constexpr uchar kInvalidBin = 255;
+
+struct LevelData
+{
+    cv::Mat gray;
+    cv::Mat edge;
+    cv::Mat bins;
+    std::vector<cv::Mat> responses;
+    Scale2D toLevel0;
+    Scale2D fromLevel0;
+};
+
+struct TemplateFeature
+{
+    cv::Point2f p0;
+    cv::Point2f normal;
+    float weight = 1.0f;
+};
+
+struct RotatedFeature
+{
+    int dx = 0;
+    int dy = 0;
+    int bin = -1;
+    float weight = 1.0f;
+};
+
+struct RotatedTemplate
+{
+    double angleDeg = 0.0;
+    std::vector<RotatedFeature> features;
+    cv::Rect bbox;
+    double totalWeight = 0.0;
+};
+
+struct Peak
+{
+    cv::Point2f center;
+    double angleDeg = 0.0;
+    double score = 0.0;
+    int contourId = -1;
+};
+
+double elapsedMsSince(const QElapsedTimer& timer)
+{
+    return timer.nsecsElapsed() / 1000000.0;
+}
+
+cv::Mat toGray8(const cv::Mat& input)
+{
+    if (input.empty()) {
+        return {};
+    }
+    cv::Mat gray;
+    if (input.channels() == 1) {
+        gray = input;
+    } else if (input.channels() == 3) {
+        cv::cvtColor(input, gray, cv::COLOR_BGR2GRAY);
+    } else if (input.channels() == 4) {
+        cv::cvtColor(input, gray, cv::COLOR_BGRA2GRAY);
+    } else {
+        return {};
+    }
+    if (gray.type() == CV_8UC1) {
+        return gray.clone();
+    }
+    cv::Mat gray8;
+    gray.convertTo(gray8, CV_8U);
+    return gray8;
+}
+
+std::vector<cv::Mat> buildMeanPyramid(const cv::Mat& gray0)
+{
+    std::vector<cv::Mat> levels;
+    levels.reserve(4);
+    levels.push_back(gray0.clone());
+    for (int i = 1; i < 4; ++i) {
+        const cv::Mat& prev = levels.back();
+        const cv::Size nextSize(std::max(1, (prev.cols + 1) / 2), std::max(1, (prev.rows + 1) / 2));
+        cv::Mat next;
+        cv::resize(prev, next, nextSize, 0.0, 0.0, cv::INTER_AREA);
+        levels.push_back(std::move(next));
+    }
+    return levels;
+}
+
+int orientationBin(const cv::Point2f& normal, int binCount)
+{
+    if (!std::isfinite(normal.x) || !std::isfinite(normal.y) || Geometry::norm(normal) <= 1.0e-6) {
+        return -1;
+    }
+    const cv::Point2f n = Geometry::normalized(normal);
+    double angle = Geometry::normalizeAngleDeg(Geometry::radToDeg(std::atan2(-n.y, n.x)));
+    if (angle >= 180.0) {
+        angle -= 180.0;
+    }
+    return std::clamp(static_cast<int>(std::floor(angle / 180.0 * binCount)), 0, binCount - 1);
+}
+
+int binDistance(int a, int b, int count)
+{
+    const int d = std::abs(a - b);
+    return std::min(d, count - d);
+}
+
+LevelData buildLevelData(const cv::Mat& gray,
+                         cv::Size level0Size,
+                         const ShapeMatchParams& params,
+                         const PyramidShapeMatchOptions& options)
+{
+    LevelData data;
+    data.gray = gray;
+    data.toLevel0 = {static_cast<double>(level0Size.width) / std::max(1, gray.cols),
+                     static_cast<double>(level0Size.height) / std::max(1, gray.rows)};
+    data.fromLevel0 = {static_cast<double>(gray.cols) / std::max(1, level0Size.width),
+                       static_cast<double>(gray.rows) / std::max(1, level0Size.height)};
+
+    cv::Mat blurred;
+    if (params.contourCoarse.gaussianSigma > 0.0) {
+        cv::GaussianBlur(gray, blurred, cv::Size(3, 3), params.contourCoarse.gaussianSigma);
+    } else {
+        blurred = gray;
+    }
+    cv::Canny(blurred, data.edge, params.contourCoarse.cannyLow, params.contourCoarse.cannyHigh);
+
+    cv::Mat gx;
+    cv::Mat gy;
+    cv::Sobel(blurred, gx, CV_32F, 1, 0, 3);
+    cv::Sobel(blurred, gy, CV_32F, 0, 1, 3);
+    data.bins = cv::Mat(gray.size(), CV_8UC1, cv::Scalar(kInvalidBin));
+    for (int y = 0; y < gray.rows; ++y) {
+        const float* gxRow = gx.ptr<float>(y);
+        const float* gyRow = gy.ptr<float>(y);
+        const uchar* edgeRow = data.edge.ptr<uchar>(y);
+        uchar* binRow = data.bins.ptr<uchar>(y);
+        for (int x = 0; x < gray.cols; ++x) {
+            if (edgeRow[x] == 0) {
+                continue;
+            }
+            const int bin = orientationBin({gxRow[x], gyRow[x]}, options.orientationBinCount);
+            if (bin >= 0) {
+                binRow[x] = static_cast<uchar>(bin);
+            }
+        }
+    }
+
+    std::vector<cv::Mat> exactResponses(static_cast<size_t>(options.orientationBinCount));
+    for (int bin = 0; bin < options.orientationBinCount; ++bin) {
+        exactResponses[static_cast<size_t>(bin)] = cv::Mat(gray.size(), CV_8UC1, cv::Scalar(0));
+    }
+    for (int y = 0; y < data.bins.rows; ++y) {
+        const uchar* bins = data.bins.ptr<uchar>(y);
+        for (int x = 0; x < data.bins.cols; ++x) {
+            const uchar bin = bins[x];
+            if (bin != kInvalidBin) {
+                exactResponses[static_cast<size_t>(bin)].ptr<uchar>(y)[x] = 255;
+            }
+        }
+    }
+    data.responses.resize(static_cast<size_t>(options.orientationBinCount));
+    for (int bin = 0; bin < options.orientationBinCount; ++bin) {
+        cv::Mat response = exactResponses[static_cast<size_t>(bin)].clone();
+        const int prev = (bin + options.orientationBinCount - 1) % options.orientationBinCount;
+        const int next = (bin + 1) % options.orientationBinCount;
+        cv::bitwise_or(response, exactResponses[static_cast<size_t>(prev)], response);
+        cv::bitwise_or(response, exactResponses[static_cast<size_t>(next)], response);
+        if (options.responseSpreadRadius > 0) {
+            const int k = options.responseSpreadRadius * 2 + 1;
+            cv::dilate(response, response, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(k, k)));
+        }
+        data.responses[static_cast<size_t>(bin)] = std::move(response);
+    }
+    return data;
+}
+
+std::vector<TemplateFeature> selectTemplateFeatures(const TemplateModel& model, int maxCount)
+{
+    std::vector<int> order(model.points.size());
+    for (int i = 0; i < static_cast<int>(order.size()); ++i) {
+        order[static_cast<size_t>(i)] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const ShapePoint& pa = model.points[static_cast<size_t>(a)];
+        const ShapePoint& pb = model.points[static_cast<size_t>(b)];
+        if (std::abs(pa.informationScore - pb.informationScore) > 1.0e-6f) return pa.informationScore > pb.informationScore;
+        if (std::abs(pa.weight - pb.weight) > 1.0e-6f) return pa.weight > pb.weight;
+        if (std::abs(pa.reliability - pb.reliability) > 1.0e-6f) return pa.reliability > pb.reliability;
+        if (std::abs(pa.gradMag - pb.gradMag) > 1.0e-6f) return pa.gradMag > pb.gradMag;
+        if (pa.contourId != pb.contourId) return pa.contourId < pb.contourId;
+        return pa.contourIndex < pb.contourIndex;
+    });
+    if (maxCount > 0 && static_cast<int>(order.size()) > maxCount) {
+        order.resize(static_cast<size_t>(maxCount));
+    }
+    std::vector<TemplateFeature> features;
+    features.reserve(order.size());
+    for (int index : order) {
+        const ShapePoint& point = model.points[static_cast<size_t>(index)];
+        if (!point.isValid() || point.weight <= 0.0f) {
+            continue;
+        }
+        features.push_back({point.p, point.n, point.weight});
+    }
+    return features;
+}
+
+int adaptiveTemplatePointCount(const TemplateModel& model, const PyramidShapeMatchOptions& options)
+{
+    const int available = static_cast<int>(model.points.size());
+    if (available <= options.adaptiveTemplatePointMin) {
+        return std::max(16, available);
+    }
+    const double area = model.rectangle2.isValid()
+        ? rectangle2Area(model.rectangle2)
+        : static_cast<double>(std::max(1, model.bbox0.width) * std::max(1, model.bbox0.height));
+    const int target = area < 60000.0 ? options.adaptiveTemplatePointMin : options.adaptiveTemplatePointMid;
+    return std::clamp(target, 16, std::max(16, options.maxTemplatePoints));
+}
+
+RotatedTemplate buildRotatedTemplate(const std::vector<TemplateFeature>& features,
+                                     double angleDeg,
+                                     const Scale2D& level0ToLevel,
+                                     int orientationBinCount)
+{
+    RotatedTemplate tmpl;
+    tmpl.angleDeg = Geometry::normalizeAngleDeg(angleDeg);
+    tmpl.features.reserve(features.size());
+    int minX = std::numeric_limits<int>::max();
+    int minY = std::numeric_limits<int>::max();
+    int maxX = std::numeric_limits<int>::min();
+    int maxY = std::numeric_limits<int>::min();
+    for (const TemplateFeature& feature : features) {
+        const cv::Point2f p = Geometry::rotateImagePointCCW(feature.p0, angleDeg);
+        const cv::Point2f n = Geometry::rotateImagePointCCW(feature.normal, angleDeg);
+        RotatedFeature out;
+        out.dx = cvRound(p.x * level0ToLevel.sx);
+        out.dy = cvRound(p.y * level0ToLevel.sy);
+        out.bin = orientationBin(n, orientationBinCount);
+        out.weight = feature.weight;
+        if (out.bin < 0) {
+            continue;
+        }
+        minX = std::min(minX, out.dx);
+        minY = std::min(minY, out.dy);
+        maxX = std::max(maxX, out.dx);
+        maxY = std::max(maxY, out.dy);
+        tmpl.totalWeight += out.weight;
+        tmpl.features.push_back(out);
+    }
+    if (!tmpl.features.empty()) {
+        tmpl.bbox = cv::Rect(minX, minY, maxX - minX + 1, maxY - minY + 1);
+    }
+    return tmpl;
+}
+
+std::vector<RotatedTemplate> buildRotatedTemplates(const std::vector<TemplateFeature>& features,
+                                                   const Scale2D& level0ToLevel,
+                                                   double angleStepDeg,
+                                                   int orientationBinCount)
+{
+    std::vector<RotatedTemplate> templates;
+    const int count = std::max(1, static_cast<int>(std::ceil(360.0 / std::max(1.0e-6, angleStepDeg))));
+    templates.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        RotatedTemplate tmpl = buildRotatedTemplate(features,
+                                                    static_cast<double>(i) * angleStepDeg,
+                                                    level0ToLevel,
+                                                    orientationBinCount);
+        if (!tmpl.features.empty()) {
+            templates.push_back(std::move(tmpl));
+        }
+    }
+    return templates;
+}
+
+double evaluateAt(const LevelData& level, const RotatedTemplate& tmpl, const cv::Point2f& center)
+{
+    if (tmpl.features.empty() || tmpl.totalWeight <= 0.0) {
+        return 0.0;
+    }
+    const int cx = cvRound(center.x);
+    const int cy = cvRound(center.y);
+    double hitWeight = 0.0;
+    for (const RotatedFeature& feature : tmpl.features) {
+        const int x = cx + feature.dx;
+        const int y = cy + feature.dy;
+        if (feature.bin >= 0 && feature.bin < static_cast<int>(level.responses.size())
+            && y >= 0 && y < level.gray.rows && x >= 0 && x < level.gray.cols
+            && level.responses[static_cast<size_t>(feature.bin)].ptr<uchar>(y)[x] > 0) {
+            hitWeight += feature.weight;
+        }
+    }
+    return hitWeight / tmpl.totalWeight;
+}
+
+std::vector<Peak> searchRoi(const LevelData& level,
+                            const std::vector<RotatedTemplate>& templates,
+                            const cv::Rect& roi,
+                            int contourId,
+                            double centerAngle,
+                            double halfAngleRange,
+                            bool restrictAngle,
+                            double nmsAngleStep,
+                            int positionStep,
+                            int maxPeaks,
+                            double minScore)
+{
+    std::vector<Peak> peaks;
+    if (roi.empty() || templates.empty() || positionStep <= 0) {
+        return peaks;
+    }
+    std::vector<std::vector<Peak>> perTemplate(templates.size());
+    const auto processTemplateRange = [&](int begin, int end) {
+        for (int templateIndex = begin; templateIndex < end; ++templateIndex) {
+            const RotatedTemplate& tmpl = templates[static_cast<size_t>(templateIndex)];
+            if (restrictAngle && std::abs(Geometry::angleDiffDeg(tmpl.angleDeg, centerAngle)) > halfAngleRange) {
+                continue;
+            }
+            if (tmpl.features.empty()) {
+                continue;
+            }
+            const int x0 = std::max(roi.x, -tmpl.bbox.x);
+            const int y0 = std::max(roi.y, -tmpl.bbox.y);
+            const int x1 = std::min(roi.x + roi.width - 1, level.gray.cols - 1 - (tmpl.bbox.x + tmpl.bbox.width - 1));
+            const int y1 = std::min(roi.y + roi.height - 1, level.gray.rows - 1 - (tmpl.bbox.y + tmpl.bbox.height - 1));
+            if (x1 < x0 || y1 < y0) {
+                continue;
+            }
+            std::vector<Peak>& localPeaks = perTemplate[static_cast<size_t>(templateIndex)];
+            for (int y = y0; y <= y1; y += positionStep) {
+                for (int x = x0; x <= x1; x += positionStep) {
+                    const double score = evaluateAt(level, tmpl, {static_cast<float>(x), static_cast<float>(y)});
+                    if (score >= minScore) {
+                        localPeaks.push_back({{static_cast<float>(x), static_cast<float>(y)},
+                                              Geometry::normalizeAngleDeg(tmpl.angleDeg),
+                                              score,
+                                              contourId});
+                    }
+                }
+            }
+        }
+    };
+    const int workEstimate = std::max(1, roi.area()) * static_cast<int>(templates.size()) / std::max(1, positionStep * positionStep);
+    if (workEstimate >= 200000) {
+        cv::parallel_for_(cv::Range(0, static_cast<int>(templates.size())), [&](const cv::Range& range) {
+            processTemplateRange(range.start, range.end);
+        });
+    } else {
+        processTemplateRange(0, static_cast<int>(templates.size()));
+    }
+    for (std::vector<Peak>& local : perTemplate) {
+        peaks.insert(peaks.end(), local.begin(), local.end());
+    }
+    std::sort(peaks.begin(), peaks.end(), [](const Peak& a, const Peak& b) {
+        if (std::abs(a.score - b.score) > 1.0e-9) return a.score > b.score;
+        if (std::abs(a.angleDeg - b.angleDeg) > 1.0e-9) return a.angleDeg < b.angleDeg;
+        if (a.center.y != b.center.y) return a.center.y < b.center.y;
+        return a.center.x < b.center.x;
+    });
+    std::vector<Peak> nms;
+    for (const Peak& peak : peaks) {
+        bool duplicate = false;
+        for (const Peak& kept : nms) {
+            const double dx = peak.center.x - kept.center.x;
+            const double dy = peak.center.y - kept.center.y;
+            const double angleDiff = std::abs(Geometry::angleDiffDeg(peak.angleDeg, kept.angleDeg));
+            const double oppositeDiff = std::abs(Geometry::angleDiffDeg(peak.angleDeg, Geometry::normalizeAngleDeg(kept.angleDeg + 180.0)));
+            if (std::sqrt(dx * dx + dy * dy) <= 3.0
+                && (angleDiff <= nmsAngleStep || oppositeDiff <= nmsAngleStep)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            nms.push_back(peak);
+            if (static_cast<int>(nms.size()) >= maxPeaks) {
+                break;
+            }
+        }
+    }
+    return nms;
+}
+
+std::vector<Peak> refinePeaksToLevel(const std::vector<Peak>& previous,
+                                     const LevelData& prevLevel,
+                                     const LevelData& level,
+                                     const std::vector<RotatedTemplate>& templates,
+                                     double angleStep,
+                                     int radius,
+                                     int maxPeaks,
+                                     double minScore)
+{
+    std::vector<Peak> out;
+    for (const Peak& seed : previous) {
+        const cv::Point2f center0 = Geometry::mapPoint(seed.center, prevLevel.toLevel0);
+        const cv::Point2f center = Geometry::mapPoint(center0, level.fromLevel0);
+        const cv::Rect roi = Geometry::clipRect(cv::Rect(cvRound(center.x) - radius,
+                                                         cvRound(center.y) - radius,
+                                                         radius * 2 + 1,
+                                                         radius * 2 + 1),
+                                                level.gray.size());
+        std::vector<Peak> local = searchRoi(level,
+                                            templates,
+                                            roi,
+                                            seed.contourId,
+                                            seed.angleDeg,
+                                            angleStep * 2.0,
+                                            true,
+                                            angleStep,
+                                            1,
+                                            1,
+                                            minScore);
+        out.insert(out.end(), local.begin(), local.end());
+    }
+    std::sort(out.begin(), out.end(), [](const Peak& a, const Peak& b) { return a.score > b.score; });
+    if (static_cast<int>(out.size()) > maxPeaks) {
+        out.resize(static_cast<size_t>(maxPeaks));
+    }
+    return out;
+}
+
+Rectangle2f poseRectangle0(const TemplateModel& model, const Pose2D& pose)
+{
+    const Rectangle2f source = model.rectangle2.isValid()
+        ? model.rectangle2
+        : makeRectangle2FromAxisAlignedRect(model.bbox0);
+    const std::vector<cv::Point2f> corners = rectangle2Corners(source);
+    std::vector<cv::Point2f> transformed;
+    transformed.reserve(corners.size());
+    for (const cv::Point2f& corner : corners) {
+        transformed.push_back(Geometry::transformPoint(corner - model.center0, pose));
+    }
+    return makeRectangle2FromPoints(transformed);
+}
+
+std::vector<PyramidShapeMatchPose> finalNms(std::vector<PyramidShapeMatchPose> poses,
+                                            const TemplateModel& model,
+                                            const PyramidShapeMatchOptions& options,
+                                            int* suppressedCount)
+{
+    std::sort(poses.begin(), poses.end(), [](const auto& a, const auto& b) {
+        return a.score > b.score;
+    });
+    const double shortSide = std::max(4.0, rectangle2ShortSide(model.rectangle2));
+    const double centerThreshold = std::max(4.0, shortSide * options.nmsCenterRatio);
+    std::vector<PyramidShapeMatchPose> out;
+    for (const PyramidShapeMatchPose& pose : poses) {
+        bool duplicate = false;
+        for (const PyramidShapeMatchPose& kept : out) {
+            const double dx = pose.pose0.x - kept.pose0.x;
+            const double dy = pose.pose0.y - kept.pose0.y;
+            const double angleDiff = std::abs(Geometry::angleDiffDeg(pose.pose0.angleDeg, kept.pose0.angleDeg));
+            const double oppositeDiff = std::abs(Geometry::angleDiffDeg(pose.pose0.angleDeg, Geometry::normalizeAngleDeg(kept.pose0.angleDeg + 180.0)));
+            const bool angleClose = options.finalNmsIgnoreAngle
+                || angleDiff <= options.nmsAngleDeg
+                || (options.mergeOppositeAngles && oppositeDiff <= options.nmsAngleDeg);
+            if (std::sqrt(dx * dx + dy * dy) <= centerThreshold && angleClose) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate && suppressedCount) {
+            ++(*suppressedCount);
+        }
+        if (!duplicate) {
+            out.push_back(pose);
+            if (static_cast<int>(out.size()) >= options.maxResults) {
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+void PyramidShapeMatchOptions::normalize()
+{
+    orientationBinCount = std::clamp(orientationBinCount, 4, 36);
+    maxTemplatePoints = std::max(16, maxTemplatePoints);
+    maxLevel3Contours = std::max(1, maxLevel3Contours);
+    maxLevel3PeaksPerContour = std::max(1, maxLevel3PeaksPerContour);
+    maxTrackedPeaksPerLevel = std::max(maxLevel3PeaksPerContour, maxTrackedPeaksPerLevel);
+    maxResults = std::max(1, maxResults);
+    adaptiveTemplatePointMin = std::clamp(adaptiveTemplatePointMin, 16, 512);
+    adaptiveTemplatePointMid = std::clamp(adaptiveTemplatePointMid, adaptiveTemplatePointMin, 512);
+    minLevel3RectangleAreaRatio = std::max(0.0, minLevel3RectangleAreaRatio);
+    level3FastRejectAreaRatio = std::clamp(level3FastRejectAreaRatio, 0.0, 1.0);
+    level3AngleStepDeg = std::max(1.0, level3AngleStepDeg);
+    level2AngleStepDeg = std::max(1.0, level2AngleStepDeg);
+    level1AngleStepDeg = std::max(1.0, level1AngleStepDeg);
+    level0AngleStepDeg = std::max(1.0, level0AngleStepDeg);
+    minScore = std::clamp(minScore, 0.0, 1.0);
+    level3PositionStep = std::max(1, level3PositionStep);
+    refineRadius = std::max(1, refineRadius);
+    responseSpreadRadius = std::max(0, responseSpreadRadius);
+    nmsCenterRatio = std::max(0.05, nmsCenterRatio);
+    nmsAngleDeg = std::max(0.0, nmsAngleDeg);
+}
+
+PyramidShapeMatcher::PyramidShapeMatcher()
+    : params_(ShapeMatchParams::defaultParams())
+{
+}
+
+PyramidShapeMatcher::PyramidShapeMatcher(const ShapeMatchParams& params)
+    : params_(params)
+{
+}
+
+void PyramidShapeMatcher::setParams(const ShapeMatchParams& params) { params_ = params; }
+const ShapeMatchParams& PyramidShapeMatcher::params() const { return params_; }
+
+PyramidShapeMatchResult PyramidShapeMatcher::match(const TemplateModel& templateModel,
+                                                   const cv::Mat& image,
+                                                   const PyramidShapeMatchOptions& inputOptions) const
+{
+    QElapsedTimer timer;
+    timer.start();
+    PyramidShapeMatchResult result;
+    PyramidShapeMatchOptions options = inputOptions;
+    options.normalize();
+    ShapeMatchParams params = params_;
+    params.normalize();
+
+    const cv::Mat gray0 = toGray8(image);
+    if (gray0.empty()) {
+        result.message = "input image must be convertible to 8-bit grayscale";
+        return result;
+    }
+    if (!templateModel.isValid() || templateModel.points.empty()) {
+        result.message = "template model is invalid";
+        return result;
+    }
+
+    QElapsedTimer stageTimer;
+    stageTimer.start();
+    const std::vector<cv::Mat> pyramid = buildMeanPyramid(gray0);
+    result.profile.pyramidBuildMs = elapsedMsSince(stageTimer);
+
+    stageTimer.restart();
+    std::vector<LevelData> levels(4);
+    for (int i = 0; i < 4; ++i) {
+        levels[static_cast<size_t>(i)] = buildLevelData(pyramid[static_cast<size_t>(i)], gray0.size(), params, options);
+    }
+    result.profile.levelDataMs = elapsedMsSince(stageTimer);
+    result.profile.pyramidLevelCount = static_cast<int>(levels.size());
+
+    stageTimer.restart();
+    const int targetTemplatePoints = adaptiveTemplatePointCount(templateModel, options);
+    const std::vector<TemplateFeature> templateFeatures = selectTemplateFeatures(templateModel, targetTemplatePoints);
+    result.profile.effectiveTemplatePointCount = static_cast<int>(templateFeatures.size());
+    result.profile.templateSelectMs = elapsedMsSince(stageTimer);
+    if (templateFeatures.empty()) {
+        result.message = "no template features";
+        return result;
+    }
+    stageTimer.restart();
+    const std::vector<RotatedTemplate> templatesL3 =
+        buildRotatedTemplates(templateFeatures, levels[3].fromLevel0, options.level3AngleStepDeg, options.orientationBinCount);
+    const std::vector<RotatedTemplate> templatesL2 =
+        buildRotatedTemplates(templateFeatures, levels[2].fromLevel0, options.level2AngleStepDeg, options.orientationBinCount);
+    const std::vector<RotatedTemplate> templatesL1 =
+        buildRotatedTemplates(templateFeatures, levels[1].fromLevel0, options.level1AngleStepDeg, options.orientationBinCount);
+    const std::vector<RotatedTemplate> templatesL0 =
+        buildRotatedTemplates(templateFeatures, levels[0].fromLevel0, options.level0AngleStepDeg, options.orientationBinCount);
+    result.profile.templateCacheMs = elapsedMsSince(stageTimer);
+    if (templatesL3.empty() || templatesL2.empty() || templatesL1.empty() || templatesL0.empty()) {
+        result.message = "failed to build rotated template cache";
+        return result;
+    }
+
+    const Rectangle2f templateRect0 = templateModel.rectangle2.isValid()
+        ? templateModel.rectangle2
+        : makeRectangle2FromAxisAlignedRect(templateModel.bbox0);
+    const double templateAreaL3 = rectangle2Area(templateRect0)
+        * levels[3].fromLevel0.areaScale();
+    const double minAreaL3 = templateAreaL3 * options.minLevel3RectangleAreaRatio;
+
+    cv::Mat edgeWork = levels[3].edge.clone();
+    std::vector<std::vector<cv::Point>> contours;
+    stageTimer.restart();
+    cv::findContours(edgeWork, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    result.profile.level3ContourMs = elapsedMsSince(stageTimer);
+    result.profile.level3ContourCount = static_cast<int>(contours.size());
+
+    std::vector<Peak> peaks;
+    int contourId = 0;
+    stageTimer.restart();
+    for (const std::vector<cv::Point>& contour : contours) {
+        if (contour.size() < 5) {
+            ++result.profile.level3SmallContourRejectCount;
+            ++contourId;
+            continue;
+        }
+        const cv::Rect quickBox = cv::boundingRect(contour);
+        if (quickBox.area() < minAreaL3 * options.level3FastRejectAreaRatio) {
+            ++result.profile.level3FastRejectCount;
+            ++contourId;
+            continue;
+        }
+        const cv::RotatedRect minRect = cv::minAreaRect(contour);
+        const Rectangle2f rect = makeRectangle2FromMinAreaRect(minRect);
+        if (!rect.isValid() || rectangle2Area(rect) < minAreaL3) {
+            ++result.profile.level3AreaRejectCount;
+            ++contourId;
+            continue;
+        }
+        ++result.profile.level3AcceptedRectCount;
+        if (result.profile.level3AcceptedRectCount > options.maxLevel3Contours) {
+            break;
+        }
+        cv::Rect roi = cv::boundingRect(rectangle2Corners(rect));
+        const double templateLongL3 = rectangle2LongSide(templateRect0) * std::max(levels[3].fromLevel0.sx, levels[3].fromLevel0.sy);
+        roi = Geometry::clipRect(Geometry::inflateRect(roi, static_cast<int>(std::ceil(templateLongL3 * 0.5 + 4.0))),
+                                 levels[3].gray.size());
+        std::vector<Peak> contourPeaks = searchRoi(levels[3],
+                                                   templatesL3,
+                                                   roi,
+                                                   contourId,
+                                                   0.0,
+                                                   180.0,
+                                                   false,
+                                                   options.level3AngleStepDeg,
+                                                   options.level3PositionStep,
+                                                   options.maxLevel3PeaksPerContour,
+                                                   options.minScore);
+        peaks.insert(peaks.end(), contourPeaks.begin(), contourPeaks.end());
+        ++contourId;
+    }
+    result.profile.level3SearchMs = elapsedMsSince(stageTimer);
+    result.profile.level3PeakCount = static_cast<int>(peaks.size());
+    if (peaks.empty()) {
+        result.message = "no level3 peaks";
+        result.profile.elapsedMs = elapsedMsSince(timer);
+        return result;
+    }
+    std::sort(peaks.begin(), peaks.end(), [](const Peak& a, const Peak& b) { return a.score > b.score; });
+    if (static_cast<int>(peaks.size()) > options.maxTrackedPeaksPerLevel) {
+        peaks.resize(static_cast<size_t>(options.maxTrackedPeaksPerLevel));
+    }
+    result.profile.level3PeakCountAfterLimit = static_cast<int>(peaks.size());
+
+    stageTimer.restart();
+    peaks = refinePeaksToLevel(peaks, levels[3], levels[2], templatesL2, options.level2AngleStepDeg,
+                               options.refineRadius, options.maxTrackedPeaksPerLevel, options.minScore);
+    result.profile.refineLevel2Ms = elapsedMsSince(stageTimer);
+    result.profile.level2PeakCount = static_cast<int>(peaks.size());
+    stageTimer.restart();
+    peaks = refinePeaksToLevel(peaks, levels[2], levels[1], templatesL1, options.level1AngleStepDeg,
+                               options.refineRadius, options.maxTrackedPeaksPerLevel, options.minScore);
+    result.profile.refineLevel1Ms = elapsedMsSince(stageTimer);
+    result.profile.level1PeakCount = static_cast<int>(peaks.size());
+    stageTimer.restart();
+    peaks = refinePeaksToLevel(peaks, levels[1], levels[0], templatesL0, options.level0AngleStepDeg,
+                               options.refineRadius, options.maxTrackedPeaksPerLevel, options.minScore);
+    result.profile.refineLevel0Ms = elapsedMsSince(stageTimer);
+    result.profile.level0PeakCount = static_cast<int>(peaks.size());
+
+    std::vector<PyramidShapeMatchPose> poses;
+    poses.reserve(peaks.size());
+    for (const Peak& peak : peaks) {
+        Pose2D pose;
+        pose.x = peak.center.x;
+        pose.y = peak.center.y;
+        pose.angleDeg = Geometry::normalizeAngleDeg(peak.angleDeg);
+        pose.score = peak.score;
+        pose.valid = true;
+        PyramidShapeMatchPose out;
+        out.pose0 = pose;
+        out.score = peak.score;
+        out.rectangle0 = poseRectangle0(templateModel, pose);
+        out.roi0 = Geometry::clipRect(cv::boundingRect(rectangle2Corners(out.rectangle0)), gray0.size());
+        out.sourceContourId = peak.contourId;
+        poses.push_back(out);
+    }
+
+    result.profile.finalPoseCountBeforeNms = static_cast<int>(poses.size());
+    stageTimer.restart();
+    result.poses = finalNms(std::move(poses), templateModel, options, &result.profile.finalNmsSuppressedCount);
+    result.profile.finalNmsMs = elapsedMsSince(stageTimer);
+    result.profile.finalPoseCount = static_cast<int>(result.poses.size());
+    result.profile.uniqueCenterCount = result.profile.finalPoseCount;
+    result.ok = !result.poses.empty();
+    result.message = result.ok ? "ok" : "no final poses";
+    result.profile.elapsedMs = elapsedMsSince(timer);
+    return result;
+}
+
+} // namespace VisionTools::Matching::ShapeMatch

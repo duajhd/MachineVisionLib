@@ -1,6 +1,9 @@
 #include "VisionTools/Matching/TemplateBuilder.h"
 
 #include "VisionTools/Matching/ChamferLevel2Matcher.h"
+#include "VisionTools/Matching/FullResContourRTableVoter.h"
+#include "VisionTools/Matching/LayeredRTableVoteMatcher.h"
+#include "VisionTools/Matching/LineModLevel2Matcher.h"
 #include "VisionTools/Matching/ContourDescriptor.h"
 #include "VisionTools/Matching/RTablePoseVoter.h"
 #include "VisionTools/Matching/ShapeMatchGeometry.h"
@@ -455,6 +458,44 @@ void computePointReliabilityAndWeight(std::vector<ShapePoint>& points, const std
     }
 }
 
+void computeInformationScore(std::vector<ShapePoint>& points)
+{
+    std::vector<float> gradValues;
+    std::vector<float> contrastValues;
+    std::vector<float> curvatureValues;
+    std::vector<float> cornerValues;
+    gradValues.reserve(points.size());
+    contrastValues.reserve(points.size());
+    curvatureValues.reserve(points.size());
+    cornerValues.reserve(points.size());
+    for (const ShapePoint& point : points) {
+        gradValues.push_back(point.gradMag);
+        contrastValues.push_back(std::abs(point.contrast));
+        curvatureValues.push_back(std::abs(point.curvature));
+        cornerValues.push_back(point.cornerness);
+    }
+    const float gradP90 = percentile(gradValues, 0.9, 1.0f);
+    const float contrastP90 = percentile(contrastValues, 0.9, 1.0f);
+    const float curvatureP90 = percentile(curvatureValues, 0.9, 1.0f);
+    const float cornerP90 = percentile(cornerValues, 0.9, 1.0f);
+    for (ShapePoint& point : points) {
+        const float gradScore = std::clamp(point.gradMag / gradP90, 0.0f, 1.0f);
+        const float contrastScore = std::clamp(std::abs(point.contrast) / contrastP90, 0.0f, 1.0f);
+        const float curvatureScore = std::clamp(std::abs(point.curvature) / curvatureP90, 0.0f, 1.0f);
+        const float cornernessScore = std::clamp(point.cornerness / cornerP90, 0.0f, 1.0f);
+        const float reliabilityScore = std::clamp(point.reliability, 0.0f, 1.0f);
+        point.curvatureSign = point.curvature > 1.0e-6f ? 1 : (point.curvature < -1.0e-6f ? -1 : 0);
+        point.informationScore = std::clamp(0.20f * gradScore
+                                                + 0.15f * contrastScore
+                                                + 0.25f * curvatureScore
+                                                + 0.25f * cornernessScore
+                                                + 0.10f * reliabilityScore,
+                                            0.0f,
+                                            1.0f);
+        point.weight = std::max(1.0e-4f, point.weight * (0.20f + 0.80f * point.informationScore));
+    }
+}
+
 void deterministicSample(std::vector<ShapePoint>& points, std::vector<std::vector<int>>& contours, int maxPoints)
 {
     if (maxPoints <= 0 || static_cast<int>(points.size()) <= maxPoints) {
@@ -835,6 +876,7 @@ TemplateBuildResult TemplateBuilder::build(const cv::Mat& templateImage, const T
 
     computeCurvature(points, contours, options.curvatureWindow);
     computePointReliabilityAndWeight(points, contours);
+    computeInformationScore(points);
     deterministicSample(points, contours, options.maxModelPoints);
     std::vector<float> modelOrientationHist = orientationHist(points);
     std::vector<float> modelCurvatureHist = curvatureHist(points);
@@ -856,7 +898,11 @@ TemplateBuildResult TemplateBuilder::build(const cv::Mat& templateImage, const T
         result.model.contourModel.clear();
     }
     result.model.rTable = buildRTableModel(result.model);
-    result.model.chamferCache = buildChamferTemplateCache(result.model, params.response.maxTemplatePointsForResponse, 10.0);
+    result.model.voteModel = buildTemplateVoteModel(result.model, FullResContourVoteOptions{});
+    result.model.layeredRTable = buildLayeredRTableTemplateCache(result.model, LayeredRTableVoteOptions{});
+    result.model.chamferCache = buildChamferTemplateCache(result.model, params.response.maxTemplatePointsForResponse, 1.0);
+    result.model.lineModCache = buildLineModTemplateCache(result.model);
+    result.model.softLineMod360Cache.clear();
 
     result.model.valid = result.model.bboxArea0 > 0.0
         && result.model.foregroundArea0 > 0.0

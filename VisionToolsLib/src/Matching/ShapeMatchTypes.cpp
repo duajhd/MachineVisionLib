@@ -230,6 +230,7 @@ bool ShapePoint::isValid() const
         && std::isfinite(cornerness)
         && std::isfinite(arcLength)
         && std::isfinite(reliability)
+        && std::isfinite(informationScore)
         && std::isfinite(weight);
 }
 
@@ -353,6 +354,103 @@ QJsonObject ChamferTemplateCache::toJson() const
     };
 }
 
+void TemplateVoteModel::clear()
+{
+    *this = TemplateVoteModel();
+}
+
+QJsonObject TemplateVoteModel::toJson() const
+{
+    return {
+        {QStringLiteral("featureCount"), static_cast<int>(features.size())},
+        {QStringLiteral("orientationBinCount"), orientationBinCount},
+        {QStringLiteral("orientationBinSizeDeg"), orientationBinSizeDeg},
+        {QStringLiteral("totalWeight"), totalWeight},
+        {QStringLiteral("templateRect2"), templateRect2.toJson()},
+        {QStringLiteral("valid"), valid}
+    };
+}
+
+void LineModTemplateCache::clear()
+{
+    *this = LineModTemplateCache();
+}
+
+QJsonObject LineModTemplateCache::toJson() const
+{
+    QJsonArray angleArray;
+    for (const LineModTemplateLut& rotation : rotations) {
+        QJsonObject item;
+        item.insert(QStringLiteral("angleDeg"), rotation.angleDeg);
+        item.insert(QStringLiteral("featureCount"), static_cast<int>(rotation.features.size()));
+        item.insert(QStringLiteral("totalWeight"), rotation.totalWeight);
+        item.insert(QStringLiteral("valid"), rotation.valid);
+        angleArray.push_back(item);
+    }
+    return {
+        {QStringLiteral("angleStepDeg"), angleStepDeg},
+        {QStringLiteral("orientationBinCount"), orientationBinCount},
+        {QStringLiteral("rotationCount"), static_cast<int>(rotations.size())},
+        {QStringLiteral("rotations"), angleArray},
+        {QStringLiteral("valid"), valid}
+    };
+}
+
+void SoftLineMod360TemplateCache::clear()
+{
+    *this = SoftLineMod360TemplateCache();
+}
+
+QJsonObject SoftLineMod360TemplateCache::toJson() const
+{
+    QJsonArray angleArray;
+    for (const SoftLineModAngleTemplate0& angle : angles) {
+        QJsonObject item;
+        item.insert(QStringLiteral("angleDeg"), angle.angleDeg);
+        item.insert(QStringLiteral("featureCount"), static_cast<int>(angle.features.size()));
+        item.insert(QStringLiteral("totalWeight"), angle.totalWeight);
+        item.insert(QStringLiteral("valid"), angle.valid);
+        angleArray.push_back(item);
+    }
+    return {
+        {QStringLiteral("angleCount"), angleCount},
+        {QStringLiteral("angleStepDeg"), angleStepDeg},
+        {QStringLiteral("templateCount"), static_cast<int>(angles.size())},
+        {QStringLiteral("angles"), angleArray},
+        {QStringLiteral("valid"), valid}
+    };
+}
+
+void LayeredRTableTemplateCache::clear()
+{
+    *this = LayeredRTableTemplateCache();
+}
+
+QJsonObject LayeredRTableTemplateCache::toJson() const
+{
+    QJsonArray layerArray;
+    for (const RTableAngleLayer& layer : layers) {
+        QJsonArray binOccupancy;
+        for (const RTableBinLayer& bin : layer.bins) {
+            binOccupancy.push_back(static_cast<int>(bin.offsets.size()));
+        }
+        QJsonObject item;
+        item.insert(QStringLiteral("angleDeg"), layer.angleDeg);
+        item.insert(QStringLiteral("binOccupancy"), binOccupancy);
+        item.insert(QStringLiteral("totalWeight"), layer.totalWeight);
+        item.insert(QStringLiteral("offsetBBox"), rectToJson(layer.offsetBBox));
+        item.insert(QStringLiteral("valid"), layer.valid);
+        layerArray.push_back(item);
+    }
+    return {
+        {QStringLiteral("angleStepDeg"), angleStepDeg},
+        {QStringLiteral("angleLayerCount"), angleLayerCount},
+        {QStringLiteral("orientationBinCount"), orientationBinCount},
+        {QStringLiteral("layers"), layerArray},
+        {QStringLiteral("valid"), valid}
+    };
+}
+
 QJsonObject ShapePoint::toJson() const
 {
     return {
@@ -364,10 +462,12 @@ QJsonObject ShapePoint::toJson() const
         {QStringLiteral("polarity"), polarity},
         {QStringLiteral("curvature"), curvature},
         {QStringLiteral("cornerness"), cornerness},
+        {QStringLiteral("curvatureSign"), curvatureSign},
         {QStringLiteral("contourId"), contourId},
         {QStringLiteral("contourIndex"), contourIndex},
         {QStringLiteral("arcLength"), arcLength},
         {QStringLiteral("reliability"), reliability},
+        {QStringLiteral("informationScore"), informationScore},
         {QStringLiteral("weight"), weight}
     };
 }
@@ -383,10 +483,12 @@ ShapePoint ShapePoint::fromJson(const QJsonObject& object)
     point.polarity = std::clamp(jsonInt(object, QStringLiteral("polarity"), point.polarity), -1, 1);
     point.curvature = static_cast<float>(jsonDouble(object, QStringLiteral("curvature"), point.curvature));
     point.cornerness = static_cast<float>(jsonDouble(object, QStringLiteral("cornerness"), point.cornerness));
+    point.curvatureSign = std::clamp(jsonInt(object, QStringLiteral("curvatureSign"), point.curvatureSign), -1, 1);
     point.contourId = jsonInt(object, QStringLiteral("contourId"), point.contourId);
     point.contourIndex = jsonInt(object, QStringLiteral("contourIndex"), point.contourIndex);
     point.arcLength = static_cast<float>(jsonDouble(object, QStringLiteral("arcLength"), point.arcLength));
     point.reliability = static_cast<float>(std::clamp(jsonDouble(object, QStringLiteral("reliability"), point.reliability), 0.0, 1.0));
+    point.informationScore = static_cast<float>(std::clamp(jsonDouble(object, QStringLiteral("informationScore"), point.informationScore), 0.0, 1.0));
     point.weight = static_cast<float>(std::max(0.0, jsonDouble(object, QStringLiteral("weight"), point.weight)));
     point.normalizeDirections();
     return point;
@@ -443,7 +545,11 @@ QJsonObject TemplateModel::toJson() const
         {QStringLiteral("rectangle2"), rectangle2.toJson()},
         {QStringLiteral("contourModel"), contourModel.toJson()},
         {QStringLiteral("rTable"), rTable.toJson()},
+        {QStringLiteral("voteModel"), voteModel.toJson()},
         {QStringLiteral("chamferCache"), chamferCache.toJson()},
+        {QStringLiteral("lineModCache"), lineModCache.toJson()},
+        {QStringLiteral("softLineMod360Cache"), softLineMod360Cache.toJson()},
+        {QStringLiteral("layeredRTable"), layeredRTable.toJson()},
         {QStringLiteral("points"), pointArray},
         {QStringLiteral("contours"), contourArray},
         {QStringLiteral("orientationHist"), QJsonArray::fromVariantList([&]() {
@@ -570,6 +676,36 @@ QJsonObject Candidate::toJson() const
         {QStringLiteral("chamferL2MeanDistance"), chamferL2MeanDistance},
         {QStringLiteral("chamferL2AngleIndex"), chamferL2AngleIndex},
         {QStringLiteral("hasChamferL2Pose"), hasChamferL2Pose},
+        {QStringLiteral("lineModPoseL2"), lineModPoseL2.toJson()},
+        {QStringLiteral("lineModPose0"), lineModPose0.toJson()},
+        {QStringLiteral("lineModScore"), lineModScore},
+        {QStringLiteral("lineModNormalScore"), lineModNormalScore},
+        {QStringLiteral("lineModMirrorScore"), lineModMirrorScore},
+        {QStringLiteral("lineModMirrorSeparation"), lineModMirrorSeparation},
+        {QStringLiteral("lineModAngleIndex"), lineModAngleIndex},
+        {QStringLiteral("hasLineModPose"), hasLineModPose},
+        {QStringLiteral("lineModMirrorRejected"), lineModMirrorRejected},
+        {QStringLiteral("softLineModPoseL2"), softLineModPoseL2.toJson()},
+        {QStringLiteral("softLineModPose0"), softLineModPose0.toJson()},
+        {QStringLiteral("softLineModScore"), softLineModScore},
+        {QStringLiteral("softLineModNormalScore"), softLineModNormalScore},
+        {QStringLiteral("softLineModMirrorScore"), softLineModMirrorScore},
+        {QStringLiteral("softLineModMirrorSeparation"), softLineModMirrorSeparation},
+        {QStringLiteral("softLineModNormalToMirrorRatio"), softLineModNormalToMirrorRatio},
+        {QStringLiteral("softLineModAngleIndex"), softLineModAngleIndex},
+        {QStringLiteral("hasSoftLineModPose"), hasSoftLineModPose},
+        {QStringLiteral("softLineModMirrorRejected"), softLineModMirrorRejected},
+        {QStringLiteral("contourVotePose0"), contourVotePose0.toJson()},
+        {QStringLiteral("hasContourVotePose"), hasContourVotePose},
+        {QStringLiteral("contourVoteScore"), contourVoteScore},
+        {QStringLiteral("contourVoteSupportRatio"), contourVoteSupportRatio},
+        {QStringLiteral("contourVoteDistanceScore"), contourVoteDistanceScore},
+        {QStringLiteral("contourVoteNormalScore"), contourVoteNormalScore},
+        {QStringLiteral("contourVoteMirrorScore"), contourVoteMirrorScore},
+        {QStringLiteral("rtableVotePose0"), rtableVotePose0.toJson()},
+        {QStringLiteral("hasRTableVotePose"), hasRTableVotePose},
+        {QStringLiteral("rtableVoteScore"), rtableVoteScore},
+        {QStringLiteral("rtableVoteSupportRatio"), rtableVoteSupportRatio},
         {QStringLiteral("refinedPose0"), refinedPose0.toJson()},
         {QStringLiteral("edgeIntersectionPose0"), edgeIntersectionPose0.toJson()},
         {QStringLiteral("edgeIntersectionCenterL2"), pointToJson(edgeIntersectionCenterL2)},

@@ -2,17 +2,60 @@
 
 #include <QObject>
 #include <QImage>
+#include <QPointF>
 #include <QPointer>
 #include <QRect>
+#include <QRectF>
 #include <QString>
 #include <QVariantMap>
 
+#include <vector>
+
 #include "VisionTools/Matching/GrayTemplate.h"
 #include "VisionTools/Matching/ShapeMatchTypes.h"
+#include "VisionTools/Matching/ShapeMatchV2.h"
 
 namespace VisionDisplay {
 class VisionDisplayItem;
 }
+
+struct ShapeGroundTruthInstance
+{
+    QString id;
+    double x = 0.0;
+    double y = 0.0;
+    double thetaDeg = 0.0;
+    double scale = 1.0;
+    double score = 0.0;
+};
+
+struct ShapeGroundTruthData
+{
+    bool valid = false;
+    QString path;
+    QString schema;
+    QString imagePath;
+    QString templateName;
+    QString source;
+    QRectF trainingRoi;
+    QPointF trainingOrigin;
+    QString trainingOriginKind;
+    std::vector<ShapeGroundTruthInstance> instances;
+
+    void clear()
+    {
+        valid = false;
+        path.clear();
+        schema.clear();
+        imagePath.clear();
+        templateName.clear();
+        source.clear();
+        trainingRoi = QRectF();
+        trainingOrigin = QPointF();
+        trainingOriginKind.clear();
+        instances.clear();
+    }
+};
 
 class IntegratedDemoController : public QObject
 {
@@ -100,8 +143,13 @@ public:
     Q_INVOKABLE bool buildShapeTemplateFromCurrentModelRoiWithParams(const QVariantMap& params);
     Q_INVOKABLE bool buildShapeTemplateFromCurrentImage(double x, double y, double width, double height);
     Q_INVOKABLE bool buildShapeTemplateFromCurrentImageWithParams(double x, double y, double width, double height, const QVariantMap& params);
+    Q_INVOKABLE bool loadShapeGroundTruth(const QString& pathOrUrl);
     Q_INVOKABLE QVariantMap runCoarseShapeMatch();
     Q_INVOKABLE QVariantMap runCoarseShapeMatchWithParams(const QVariantMap& params);
+    Q_INVOKABLE bool buildShapeTemplateV2FromCurrentModelRoi();
+    Q_INVOKABLE bool buildShapeTemplateV2FromCurrentModelRoiWithParams(const QVariantMap& params);
+    Q_INVOKABLE QVariantMap runCoarseShapeMatchV2();
+    Q_INVOKABLE QVariantMap runCoarseShapeMatchV2WithParams(const QVariantMap& params);
     Q_INVOKABLE QString lastShapeMatchDiagnostics() const;
     Q_INVOKABLE void clearShapeMatchGraphics();
     Q_INVOKABLE QString runDependencySelfTest();
@@ -141,5 +189,8 @@ private:
     QString m_grayMatchDiagnostics;
     VisionTools::Matching::ShapeMatch::TemplateModel m_shapeTemplateModel;
     QRect m_shapeTemplateRoi;
+    ShapeGroundTruthData m_shapeGroundTruth;
+    VisionTools::Matching::ShapeMatchV2::Detector m_shapeMatchV2Detector;
+    QRect m_shapeTemplateV2Roi;
     QString m_shapeMatchDiagnostics;
 };

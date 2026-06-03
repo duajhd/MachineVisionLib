@@ -613,7 +613,8 @@ ValidationResult ChamferLevel2Options::validate(const std::string& prefix) const
     auto error = [&](const char* name) {
         result.addError(QStringLiteral("%1.%2 is invalid").arg(p, QString::fromLatin1(name)));
     };
-    if (std::abs(angleStepDeg - 10.0) > 1.0e-6) result.addWarning(QStringLiteral("%1.angleStepDeg should be 10").arg(p));
+    if (angleStepDeg <= 0.0) error("angleStepDeg");
+    if (std::abs(angleStepDeg - 1.0) > 1.0e-6) result.addWarning(QStringLiteral("%1.angleStepDeg should be 1").arg(p));
     if (lowScoreStepPx < 1 || midScoreStepPx < 1 || highScoreStepPx < 1 || strongScoreStepPx < 1) error("step");
     if (!(lowScoreStepPx >= midScoreStepPx && midScoreStepPx >= highScoreStepPx && highScoreStepPx >= strongScoreStepPx)) error("step order");
     if (topCoarsePeaksToRefine < 0) error("topCoarsePeaksToRefine");
@@ -773,7 +774,7 @@ ChamferTemplateCache buildChamferTemplateCache(const TemplateModel& model,
         lut.valid = !lut.points.empty() && lut.totalWeight > 0.0;
         cache.rotations.push_back(std::move(lut));
     }
-    cache.valid = cache.rotations.size() == 36
+    cache.valid = static_cast<int>(cache.rotations.size()) == count
         && std::all_of(cache.rotations.begin(), cache.rotations.end(), [](const RotatedTemplateLut& lut) { return lut.valid; });
     return cache;
 }
@@ -847,9 +848,10 @@ ChamferLevel2Result ChamferLevel2Matcher::match(const TemplateModel& templateMod
         return finish();
     }
 
-    result.profile.usedPrecomputedTemplateCache = templateModel.chamferCache.valid;
+    result.profile.usedPrecomputedTemplateCache = templateModel.chamferCache.valid
+        && std::abs(templateModel.chamferCache.angleStepDeg - options.angleStepDeg) <= 1.0e-6;
     phaseTimer.restart();
-    ChamferTemplateCache cache = templateModel.chamferCache.valid
+    ChamferTemplateCache cache = result.profile.usedPrecomputedTemplateCache
         ? templateModel.chamferCache
         : buildChamferTemplateCache(templateModel, params_.response.maxTemplatePointsForResponse, options.angleStepDeg);
     result.profile.templateCacheBuildMs = static_cast<double>(phaseTimer.elapsed());
@@ -1078,12 +1080,12 @@ bool chamferLevel2MatcherSelfTest(QString* errorMessage)
         model.points.push_back(p);
     }
     model.valid = true;
-    model.chamferCache = buildChamferTemplateCache(model, 512, 10.0);
-    if (!model.chamferCache.valid || model.chamferCache.rotations.size() != 36) {
-        return fail(errorMessage, QStringLiteral("chamfer cache 36 rotations failed"));
+    model.chamferCache = buildChamferTemplateCache(model, 512, 1.0);
+    if (!model.chamferCache.valid || model.chamferCache.rotations.size() != 360) {
+        return fail(errorMessage, QStringLiteral("chamfer cache 360 rotations failed"));
     }
-    for (int i = 0; i < 36; ++i) {
-        if (std::abs(model.chamferCache.rotations[static_cast<size_t>(i)].angleDeg - i * 10.0) > 1.0e-6) {
+    for (int i = 0; i < 360; ++i) {
+        if (std::abs(model.chamferCache.rotations[static_cast<size_t>(i)].angleDeg - i * 1.0) > 1.0e-6) {
             return fail(errorMessage, QStringLiteral("chamfer cache angle mismatch"));
         }
     }
@@ -1153,8 +1155,8 @@ bool chamferLevel2MatcherSelfTest(QString* errorMessage)
         std::abs(found.chamferL2PoseL2.y - centerL2.y) > 3.0) {
         return fail(errorMessage, QStringLiteral("chamfer l2 pose is not close to true center"));
     }
-    if (std::fmod(found.chamferL2PoseL2.angleDeg, 10.0) != 0.0) {
-        return fail(errorMessage, QStringLiteral("chamfer angle is not a 10 degree bucket"));
+    if (std::fmod(found.chamferL2PoseL2.angleDeg, 1.0) != 0.0) {
+        return fail(errorMessage, QStringLiteral("chamfer angle is not a 1 degree bucket"));
     }
 
     ChamferLevel2Options scalarPointOptions = options;
