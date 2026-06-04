@@ -73,6 +73,8 @@ constexpr char singleCaliperToolId[] = "SingleCaliperDebug_1";
 constexpr char grayMatchToolId[] = "GrayMatch_1";
 constexpr char shapeMatchToolId[] = "ShapeMatch_1";
 constexpr char shapeMatchV2ToolId[] = "ShapeMatchV2_1";
+constexpr double pyramidLevel3StrongEdgeLowScale = 1.5;
+constexpr double pyramidLevel3StrongEdgeHighScale = 1.5;
 
 VisionTools::RobustLossType robustLossFromName(const QString& lossType)
 {
@@ -485,6 +487,125 @@ bool saveMatPng(const QString& path, const cv::Mat& mat, QString* errorMessage)
         return false;
     }
     return true;
+}
+
+bool saveMatBmp(const QString& path, const cv::Mat& mat, QString* errorMessage)
+{
+    const QImage image = matToQImageCopy(mat);
+    if (image.isNull()) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("empty or unsupported image");
+        }
+        return false;
+    }
+    if (!image.save(path, "BMP")) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("QImage::save failed");
+        }
+        return false;
+    }
+    return true;
+}
+
+struct PyramidLevel3DebugImages
+{
+    cv::Mat gray3;
+    cv::Mat edgeBinary3;
+    cv::Mat edgeSearchRoi3;
+    int searchRoiCount = 0;
+};
+
+PyramidLevel3DebugImages makePyramidLevel3DebugImages(
+    const cv::Mat& gray0,
+    const VisionTools::Matching::ShapeMatch::ShapeMatchParams& params,
+    const VisionTools::Matching::ShapeMatch::TemplateModel& templateModel,
+    const VisionTools::Matching::ShapeMatch::PyramidShapeMatchOptions& options)
+{
+    using namespace VisionTools::Matching::ShapeMatch;
+
+    PyramidLevel3DebugImages images;
+    if (gray0.empty() || gray0.type() != CV_8UC1) {
+        return images;
+    }
+
+    cv::Mat current = gray0;
+    for (int level = 1; level <= 3; ++level) {
+        const cv::Size nextSize(std::max(1, (current.cols + 1) / 2),
+                                std::max(1, (current.rows + 1) / 2));
+        cv::Mat next;
+        cv::resize(current, next, nextSize, 0.0, 0.0, cv::INTER_AREA);
+        current = std::move(next);
+    }
+    images.gray3 = current;
+
+    cv::Mat blurred;
+    const cv::Mat edgeInput = [&]() -> cv::Mat {
+        if (params.contourCoarse.gaussianSigma > 0.0) {
+            cv::GaussianBlur(images.gray3, blurred, cv::Size(3, 3), params.contourCoarse.gaussianSigma);
+            return blurred;
+        }
+        return images.gray3;
+    }();
+
+    const double cannyLow = params.contourCoarse.cannyLow * pyramidLevel3StrongEdgeLowScale;
+    const double cannyHigh = params.contourCoarse.cannyHigh * pyramidLevel3StrongEdgeHighScale;
+    cv::Canny(edgeInput, images.edgeBinary3, cannyLow, cannyHigh);
+
+    cv::Mat gx;
+    cv::Mat gy;
+    cv::Mat gradMag;
+    cv::Sobel(edgeInput, gx, CV_32F, 1, 0, 3);
+    cv::Sobel(edgeInput, gy, CV_32F, 0, 1, 3);
+    cv::magnitude(gx, gy, gradMag);
+    for (int y = 0; y < images.edgeBinary3.rows; ++y) {
+        uchar* edgeRow = images.edgeBinary3.ptr<uchar>(y);
+        const float* magRow = gradMag.ptr<float>(y);
+        for (int x = 0; x < images.edgeBinary3.cols; ++x) {
+            if (edgeRow[x] != 0 && magRow[x] < cannyHigh) {
+                edgeRow[x] = 0;
+            }
+        }
+    }
+
+    cv::cvtColor(images.edgeBinary3, images.edgeSearchRoi3, cv::COLOR_GRAY2BGR);
+    if (!templateModel.isValid()) {
+        return images;
+    }
+
+    const Rectangle2f templateRect0 = templateModel.rectangle2.isValid()
+        ? templateModel.rectangle2
+        : makeRectangle2FromAxisAlignedRect(templateModel.bbox0);
+    const Scale2D level0ToLevel3{static_cast<double>(images.gray3.cols) / std::max(1, gray0.cols),
+                                 static_cast<double>(images.gray3.rows) / std::max(1, gray0.rows)};
+    const double templateAreaL3 = rectangle2Area(templateRect0) * level0ToLevel3.areaScale();
+    const double minAreaL3 = templateAreaL3 * options.minLevel3RectangleAreaRatio;
+    const double templateLongL3 = rectangle2LongSide(templateRect0) * std::max(level0ToLevel3.sx, level0ToLevel3.sy);
+    const int roiPadding = static_cast<int>(std::ceil(templateLongL3 * 0.5 + 4.0));
+
+    cv::Mat edgeWork = images.edgeBinary3.clone();
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(edgeWork, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    for (const std::vector<cv::Point>& contour : contours) {
+        if (contour.size() < 5) {
+            continue;
+        }
+        const cv::Rect quickBox = cv::boundingRect(contour);
+        if (quickBox.area() < minAreaL3 * options.level3FastRejectAreaRatio) {
+            continue;
+        }
+        const Rectangle2f rect = makeRectangle2FromMinAreaRect(cv::minAreaRect(contour));
+        if (!rect.isValid() || rectangle2Area(rect) < minAreaL3) {
+            continue;
+        }
+        cv::Rect roi = cv::boundingRect(rectangle2Corners(rect));
+        roi = Geometry::clipRect(Geometry::inflateRect(roi, roiPadding), images.gray3.size());
+        if (roi.empty()) {
+            continue;
+        }
+        cv::rectangle(images.edgeSearchRoi3, roi, cv::Scalar(0, 255, 0), 1, cv::LINE_8);
+        ++images.searchRoiCount;
+    }
+    return images;
 }
 
 void drawRectangle2(cv::Mat& canvas,
@@ -3176,6 +3297,41 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     }
     pyramidReport.insert(QStringLiteral("poses"), reportPoses);
 
+    const PyramidLevel3DebugImages level3DebugImages =
+        makePyramidLevel3DebugImages(gray0, params, m_shapeTemplateModel, pyramidOptions);
+    const QDir reportDir(shapeMatchReportDir());
+    const QString level3GrayPath = reportDir.filePath(QStringLiteral("latest_v1_level3_gray.bmp"));
+    const QString level3EdgePath = reportDir.filePath(QStringLiteral("latest_v1_level3_edge_binary.bmp"));
+    const QString level3EdgeSearchRoiPath = reportDir.filePath(QStringLiteral("latest_v1_level3_edge_search_roi2.bmp"));
+    QString level3GrayError;
+    QString level3EdgeError;
+    QString level3EdgeSearchRoiError;
+    const bool level3GraySaved = saveMatBmp(level3GrayPath, level3DebugImages.gray3, &level3GrayError);
+    const bool level3EdgeSaved = saveMatBmp(level3EdgePath, level3DebugImages.edgeBinary3, &level3EdgeError);
+    const bool level3EdgeSearchRoiSaved =
+        saveMatBmp(level3EdgeSearchRoiPath, level3DebugImages.edgeSearchRoi3, &level3EdgeSearchRoiError);
+    QJsonObject debugImages;
+    debugImages.insert(QStringLiteral("level3GrayBmpSaved"), level3GraySaved);
+    debugImages.insert(QStringLiteral("level3EdgeBinaryBmpSaved"), level3EdgeSaved);
+    debugImages.insert(QStringLiteral("level3EdgeSearchRoiBmpSaved"), level3EdgeSearchRoiSaved);
+    debugImages.insert(QStringLiteral("level3GrayBmpPath"), level3GrayPath);
+    debugImages.insert(QStringLiteral("level3EdgeBinaryBmpPath"), level3EdgePath);
+    debugImages.insert(QStringLiteral("level3EdgeSearchRoiBmpPath"), level3EdgeSearchRoiPath);
+    debugImages.insert(QStringLiteral("level3GrayWidth"), level3DebugImages.gray3.cols);
+    debugImages.insert(QStringLiteral("level3GrayHeight"), level3DebugImages.gray3.rows);
+    debugImages.insert(QStringLiteral("level3EdgeNonZero"), level3DebugImages.edgeBinary3.empty() ? 0 : cv::countNonZero(level3DebugImages.edgeBinary3));
+    debugImages.insert(QStringLiteral("level3SearchRoiCount"), level3DebugImages.searchRoiCount);
+    if (!level3GraySaved) {
+        debugImages.insert(QStringLiteral("level3GrayBmpError"), level3GrayError);
+    }
+    if (!level3EdgeSaved) {
+        debugImages.insert(QStringLiteral("level3EdgeBinaryBmpError"), level3EdgeError);
+    }
+    if (!level3EdgeSearchRoiSaved) {
+        debugImages.insert(QStringLiteral("level3EdgeSearchRoiBmpError"), level3EdgeSearchRoiError);
+    }
+    pyramidReport.insert(QStringLiteral("debugImages"), debugImages);
+
     QString pyramidReportError;
     const QString pyramidReportPath = defaultShapeMatchReportPath();
     const bool pyramidReportSaved = saveJsonObject(pyramidReportPath, pyramidReport, &pyramidReportError);
@@ -3190,6 +3346,12 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     output.insert(QStringLiteral("elapsedMs"), static_cast<double>(pyramidElapsedMs));
     output.insert(QStringLiteral("reportSaved"), pyramidReportSaved);
     output.insert(QStringLiteral("reportPath"), pyramidReportPath);
+    output.insert(QStringLiteral("level3GrayBmpSaved"), level3GraySaved);
+    output.insert(QStringLiteral("level3GrayBmpPath"), level3GrayPath);
+    output.insert(QStringLiteral("level3EdgeBinaryBmpSaved"), level3EdgeSaved);
+    output.insert(QStringLiteral("level3EdgeBinaryBmpPath"), level3EdgePath);
+    output.insert(QStringLiteral("level3EdgeSearchRoiBmpSaved"), level3EdgeSearchRoiSaved);
+    output.insert(QStringLiteral("level3EdgeSearchRoiBmpPath"), level3EdgeSearchRoiPath);
     if (!pyramidReportSaved) {
         output.insert(QStringLiteral("reportError"), pyramidReportError);
     }

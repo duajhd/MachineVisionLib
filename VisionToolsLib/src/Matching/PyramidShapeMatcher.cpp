@@ -9,19 +9,24 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 namespace VisionTools::Matching::ShapeMatch {
 namespace {
 
 constexpr uchar kInvalidBin = 255;
+constexpr double kLevel3StrongEdgeLowScale = 1.5;
+constexpr double kLevel3StrongEdgeHighScale = 1.5;
+constexpr double kLevel2RefineAngleRangeDeg = 15.0;
+constexpr double kLevel1RefineAngleRangeDeg = 8.0;
 
 struct LevelData
 {
     cv::Mat gray;
     cv::Mat edge;
     cv::Mat bins;
-    std::vector<cv::Mat> responses;
+    cv::Mat responseMask;
     Scale2D toLevel0;
     Scale2D fromLevel0;
 };
@@ -119,10 +124,7 @@ int binDistance(int a, int b, int count)
     return std::min(d, count - d);
 }
 
-LevelData buildLevelData(const cv::Mat& gray,
-                         cv::Size level0Size,
-                         const ShapeMatchParams& params,
-                         const PyramidShapeMatchOptions& options)
+LevelData makeLevelGeometry(const cv::Mat& gray, cv::Size level0Size)
 {
     LevelData data;
     data.gray = gray;
@@ -130,6 +132,56 @@ LevelData buildLevelData(const cv::Mat& gray,
                      static_cast<double>(level0Size.height) / std::max(1, gray.rows)};
     data.fromLevel0 = {static_cast<double>(gray.cols) / std::max(1, level0Size.width),
                        static_cast<double>(gray.rows) / std::max(1, level0Size.height)};
+    return data;
+}
+
+cv::Vec2i bitForBin(int bin)
+{
+    cv::Vec2i bit(0, 0);
+    if (bin < 0 || bin >= 64) {
+        return bit;
+    }
+    const uint32_t value = uint32_t{1} << static_cast<uint32_t>(bin % 32);
+    bit[bin / 32] = static_cast<int>(value);
+    return bit;
+}
+
+cv::Vec2i softMaskForBin(int bin, int binCount)
+{
+    cv::Vec2i mask(0, 0);
+    if (bin < 0 || binCount <= 0) {
+        return mask;
+    }
+    const int prev = (bin + binCount - 1) % binCount;
+    const int next = (bin + 1) % binCount;
+    for (int candidate : {prev, bin, next}) {
+        const cv::Vec2i bit = bitForBin(candidate);
+        mask[0] |= bit[0];
+        mask[1] |= bit[1];
+    }
+    return mask;
+}
+
+void orMaskAt(cv::Mat& responseMask, int x, int y, const cv::Vec2i& mask)
+{
+    cv::Vec2i& cell = responseMask.at<cv::Vec2i>(y, x);
+    cell[0] |= mask[0];
+    cell[1] |= mask[1];
+}
+
+bool containsBin(const cv::Vec2i& responseMask, int bin)
+{
+    const cv::Vec2i bit = bitForBin(bin);
+    return ((responseMask[0] & bit[0]) != 0) || ((responseMask[1] & bit[1]) != 0);
+}
+
+LevelData buildLevelData(const cv::Mat& gray,
+                         cv::Size level0Size,
+                         const ShapeMatchParams& params,
+                         const PyramidShapeMatchOptions& options,
+                         int pyramidLevel)
+{
+    LevelData data = makeLevelGeometry(gray, level0Size);
 
     cv::Mat blurred;
     if (params.contourCoarse.gaussianSigma > 0.0) {
@@ -137,12 +189,30 @@ LevelData buildLevelData(const cv::Mat& gray,
     } else {
         blurred = gray;
     }
-    cv::Canny(blurred, data.edge, params.contourCoarse.cannyLow, params.contourCoarse.cannyHigh);
+    const bool strongLevel3Edges = pyramidLevel == 3;
+    const double cannyLow = params.contourCoarse.cannyLow
+        * (strongLevel3Edges ? kLevel3StrongEdgeLowScale : 1.0);
+    const double cannyHigh = params.contourCoarse.cannyHigh
+        * (strongLevel3Edges ? kLevel3StrongEdgeHighScale : 1.0);
+    cv::Canny(blurred, data.edge, cannyLow, cannyHigh);
 
     cv::Mat gx;
     cv::Mat gy;
+    cv::Mat gradMag;
     cv::Sobel(blurred, gx, CV_32F, 1, 0, 3);
     cv::Sobel(blurred, gy, CV_32F, 0, 1, 3);
+    cv::magnitude(gx, gy, gradMag);
+    if (strongLevel3Edges) {
+        for (int y = 0; y < data.edge.rows; ++y) {
+            uchar* edgeRow = data.edge.ptr<uchar>(y);
+            const float* magRow = gradMag.ptr<float>(y);
+            for (int x = 0; x < data.edge.cols; ++x) {
+                if (edgeRow[x] != 0 && magRow[x] < cannyHigh) {
+                    edgeRow[x] = 0;
+                }
+            }
+        }
+    }
     data.bins = cv::Mat(gray.size(), CV_8UC1, cv::Scalar(kInvalidBin));
     for (int y = 0; y < gray.rows; ++y) {
         const float* gxRow = gx.ptr<float>(y);
@@ -160,31 +230,21 @@ LevelData buildLevelData(const cv::Mat& gray,
         }
     }
 
-    std::vector<cv::Mat> exactResponses(static_cast<size_t>(options.orientationBinCount));
-    for (int bin = 0; bin < options.orientationBinCount; ++bin) {
-        exactResponses[static_cast<size_t>(bin)] = cv::Mat(gray.size(), CV_8UC1, cv::Scalar(0));
-    }
+    data.responseMask = cv::Mat(gray.size(), CV_32SC2, cv::Scalar(0, 0));
+    const int spreadRadius = std::max(0, options.responseSpreadRadius);
     for (int y = 0; y < data.bins.rows; ++y) {
         const uchar* bins = data.bins.ptr<uchar>(y);
         for (int x = 0; x < data.bins.cols; ++x) {
             const uchar bin = bins[x];
             if (bin != kInvalidBin) {
-                exactResponses[static_cast<size_t>(bin)].ptr<uchar>(y)[x] = 255;
+                const cv::Vec2i mask = softMaskForBin(static_cast<int>(bin), options.orientationBinCount);
+                for (int yy = std::max(0, y - spreadRadius); yy <= std::min(data.bins.rows - 1, y + spreadRadius); ++yy) {
+                    for (int xx = std::max(0, x - spreadRadius); xx <= std::min(data.bins.cols - 1, x + spreadRadius); ++xx) {
+                        orMaskAt(data.responseMask, xx, yy, mask);
+                    }
+                }
             }
         }
-    }
-    data.responses.resize(static_cast<size_t>(options.orientationBinCount));
-    for (int bin = 0; bin < options.orientationBinCount; ++bin) {
-        cv::Mat response = exactResponses[static_cast<size_t>(bin)].clone();
-        const int prev = (bin + options.orientationBinCount - 1) % options.orientationBinCount;
-        const int next = (bin + 1) % options.orientationBinCount;
-        cv::bitwise_or(response, exactResponses[static_cast<size_t>(prev)], response);
-        cv::bitwise_or(response, exactResponses[static_cast<size_t>(next)], response);
-        if (options.responseSpreadRadius > 0) {
-            const int k = options.responseSpreadRadius * 2 + 1;
-            cv::dilate(response, response, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(k, k)));
-        }
-        data.responses[static_cast<size_t>(bin)] = std::move(response);
     }
     return data;
 }
@@ -231,6 +291,21 @@ int adaptiveTemplatePointCount(const TemplateModel& model, const PyramidShapeMat
         : static_cast<double>(std::max(1, model.bbox0.width) * std::max(1, model.bbox0.height));
     const int target = area < 60000.0 ? options.adaptiveTemplatePointMin : options.adaptiveTemplatePointMid;
     return std::clamp(target, 16, std::max(16, options.maxTemplatePoints));
+}
+
+std::vector<TemplateFeature> downsampleTemplateFeatures(const std::vector<TemplateFeature>& features, int targetCount)
+{
+    if (targetCount <= 0 || static_cast<int>(features.size()) <= targetCount) {
+        return features;
+    }
+    std::vector<TemplateFeature> sampled;
+    sampled.reserve(static_cast<size_t>(targetCount));
+    for (int i = 0; i < targetCount; ++i) {
+        const int sourceIndex = static_cast<int>(
+            std::floor((static_cast<double>(i) + 0.5) * static_cast<double>(features.size()) / static_cast<double>(targetCount)));
+        sampled.push_back(features[static_cast<size_t>(std::clamp(sourceIndex, 0, static_cast<int>(features.size()) - 1))]);
+    }
+    return sampled;
 }
 
 RotatedTemplate buildRotatedTemplate(const std::vector<TemplateFeature>& features,
@@ -300,9 +375,9 @@ double evaluateAt(const LevelData& level, const RotatedTemplate& tmpl, const cv:
     for (const RotatedFeature& feature : tmpl.features) {
         const int x = cx + feature.dx;
         const int y = cy + feature.dy;
-        if (feature.bin >= 0 && feature.bin < static_cast<int>(level.responses.size())
+        if (feature.bin >= 0 && !level.responseMask.empty()
             && y >= 0 && y < level.gray.rows && x >= 0 && x < level.gray.cols
-            && level.responses[static_cast<size_t>(feature.bin)].ptr<uchar>(y)[x] > 0) {
+            && containsBin(level.responseMask.at<cv::Vec2i>(y, x), feature.bin)) {
             hitWeight += feature.weight;
         }
     }
@@ -402,6 +477,7 @@ std::vector<Peak> refinePeaksToLevel(const std::vector<Peak>& previous,
                                      const LevelData& level,
                                      const std::vector<RotatedTemplate>& templates,
                                      double angleStep,
+                                     double halfAngleRange,
                                      int radius,
                                      int maxPeaks,
                                      double minScore)
@@ -420,7 +496,7 @@ std::vector<Peak> refinePeaksToLevel(const std::vector<Peak>& previous,
                                             roi,
                                             seed.contourId,
                                             seed.angleDeg,
-                                            angleStep * 2.0,
+                                            halfAngleRange,
                                             true,
                                             angleStep,
                                             1,
@@ -556,15 +632,17 @@ PyramidShapeMatchResult PyramidShapeMatcher::match(const TemplateModel& template
 
     stageTimer.restart();
     std::vector<LevelData> levels(4);
-    for (int i = 0; i < 4; ++i) {
-        levels[static_cast<size_t>(i)] = buildLevelData(pyramid[static_cast<size_t>(i)], gray0.size(), params, options);
+    levels[0] = makeLevelGeometry(pyramid[0], gray0.size());
+    for (int i = 1; i < 4; ++i) {
+        levels[static_cast<size_t>(i)] = buildLevelData(pyramid[static_cast<size_t>(i)], gray0.size(), params, options, i);
     }
     result.profile.levelDataMs = elapsedMsSince(stageTimer);
     result.profile.pyramidLevelCount = static_cast<int>(levels.size());
 
     stageTimer.restart();
-    const int targetTemplatePoints = adaptiveTemplatePointCount(templateModel, options);
-    const std::vector<TemplateFeature> templateFeatures = selectTemplateFeatures(templateModel, targetTemplatePoints);
+    const int highInformationPointCount = std::min(128, std::max(16, options.maxTemplatePoints));
+    const std::vector<TemplateFeature> highInformationFeatures = selectTemplateFeatures(templateModel, highInformationPointCount);
+    const std::vector<TemplateFeature> templateFeatures = downsampleTemplateFeatures(highInformationFeatures, 64);
     result.profile.effectiveTemplatePointCount = static_cast<int>(templateFeatures.size());
     result.profile.templateSelectMs = elapsedMsSince(stageTimer);
     if (templateFeatures.empty()) {
@@ -578,10 +656,8 @@ PyramidShapeMatchResult PyramidShapeMatcher::match(const TemplateModel& template
         buildRotatedTemplates(templateFeatures, levels[2].fromLevel0, options.level2AngleStepDeg, options.orientationBinCount);
     const std::vector<RotatedTemplate> templatesL1 =
         buildRotatedTemplates(templateFeatures, levels[1].fromLevel0, options.level1AngleStepDeg, options.orientationBinCount);
-    const std::vector<RotatedTemplate> templatesL0 =
-        buildRotatedTemplates(templateFeatures, levels[0].fromLevel0, options.level0AngleStepDeg, options.orientationBinCount);
     result.profile.templateCacheMs = elapsedMsSince(stageTimer);
-    if (templatesL3.empty() || templatesL2.empty() || templatesL1.empty() || templatesL0.empty()) {
+    if (templatesL3.empty() || templatesL2.empty() || templatesL1.empty()) {
         result.message = "failed to build rotated template cache";
         return result;
     }
@@ -659,26 +735,23 @@ PyramidShapeMatchResult PyramidShapeMatcher::match(const TemplateModel& template
 
     stageTimer.restart();
     peaks = refinePeaksToLevel(peaks, levels[3], levels[2], templatesL2, options.level2AngleStepDeg,
-                               options.refineRadius, options.maxTrackedPeaksPerLevel, options.minScore);
+                               kLevel2RefineAngleRangeDeg, options.refineRadius, options.maxTrackedPeaksPerLevel, options.minScore);
     result.profile.refineLevel2Ms = elapsedMsSince(stageTimer);
     result.profile.level2PeakCount = static_cast<int>(peaks.size());
     stageTimer.restart();
     peaks = refinePeaksToLevel(peaks, levels[2], levels[1], templatesL1, options.level1AngleStepDeg,
-                               options.refineRadius, options.maxTrackedPeaksPerLevel, options.minScore);
+                               kLevel1RefineAngleRangeDeg, options.refineRadius, options.maxTrackedPeaksPerLevel, options.minScore);
     result.profile.refineLevel1Ms = elapsedMsSince(stageTimer);
     result.profile.level1PeakCount = static_cast<int>(peaks.size());
-    stageTimer.restart();
-    peaks = refinePeaksToLevel(peaks, levels[1], levels[0], templatesL0, options.level0AngleStepDeg,
-                               options.refineRadius, options.maxTrackedPeaksPerLevel, options.minScore);
-    result.profile.refineLevel0Ms = elapsedMsSince(stageTimer);
     result.profile.level0PeakCount = static_cast<int>(peaks.size());
 
     std::vector<PyramidShapeMatchPose> poses;
     poses.reserve(peaks.size());
     for (const Peak& peak : peaks) {
+        const cv::Point2f center0 = Geometry::mapPoint(peak.center, levels[1].toLevel0);
         Pose2D pose;
-        pose.x = peak.center.x;
-        pose.y = peak.center.y;
+        pose.x = center0.x;
+        pose.y = center0.y;
         pose.angleDeg = Geometry::normalizeAngleDeg(peak.angleDeg);
         pose.score = peak.score;
         pose.valid = true;
