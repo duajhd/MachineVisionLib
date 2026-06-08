@@ -15,6 +15,17 @@ class VISIONTOOLS_API FindEllipseTool
 public:
     FindEllipseTool();
 
+    void setInputImage(const ImageView& image);
+    const ImageView& inputImage() const;
+
+    FindEllipseRunParams& runParams();
+    const FindEllipseRunParams& runParams() const;
+
+    const FindEllipseResults& results() const;
+    const ToolRunStatus& runStatus() const;
+
+    void run();
+
     void setParams(const FindEllipseParams& params);
     const FindEllipseParams& params() const;
 
@@ -36,6 +47,10 @@ private:
 
     double computeScore(const FindEllipseResult& result) const;
 
+    ImageView m_inputImage;
+    FindEllipseRunParams m_runParams;
+    FindEllipseResults m_results;
+    ToolRunStatus m_runStatus;
     FindEllipseParams m_params;
 };
 

@@ -1,5 +1,6 @@
 #include "VisionTools/FindCircleTool.h"
 
+#include <QElapsedTimer>
 #include <QStringList>
 
 #include <algorithm>
@@ -12,6 +13,67 @@ namespace VisionTools {
 namespace {
 
 constexpr double pi = 3.14159265358979323846;
+
+FindCircleParams legacyParamsFromRunParams(const FindCircleRunParams& runParams)
+{
+    FindCircleParams params;
+    params.caliperParams = runParams.caliperRunParams;
+    params.fitParams = runParams.fitParams;
+    params.minEdgeResponse = runParams.minEdgeResponse;
+    params.circleExpectedPositionTolerance = runParams.expectedPositionTolerance;
+    return params;
+}
+
+CircleSearchRegion searchRegionFromRunParams(const FindCircleRunParams& runParams)
+{
+    const CircleArc& arc = runParams.expectedCircularArc;
+    CircleSearchRegion region;
+    region.centerX = arc.centerX;
+    region.centerY = arc.centerY;
+    region.radius = arc.radius;
+    region.startAngleDeg = arc.startAngleDeg;
+    region.spanAngleDeg = arc.spanAngleDeg;
+    region.searchLength = runParams.caliperSearchLength;
+    region.caliperWidth = runParams.caliperProjectionLength;
+    region.caliperCount = std::max(3, runParams.numCalipers);
+    region.searchDirection = runParams.searchDirection;
+    return region;
+}
+
+CircleArc arcFromCircle(const CircleModel& circle)
+{
+    CircleArc arc;
+    arc.centerX = circle.centerX;
+    arc.centerY = circle.centerY;
+    arc.radius = circle.radius;
+    arc.startAngleDeg = 0.0;
+    arc.spanAngleDeg = 360.0;
+    return arc;
+}
+
+FindCircleResults resultsFromLegacyResult(const FindCircleResult& result)
+{
+    FindCircleResults results;
+    results.rawResult = result;
+    results.expectedCircularArc.centerX = result.searchRegion.centerX;
+    results.expectedCircularArc.centerY = result.searchRegion.centerY;
+    results.expectedCircularArc.radius = result.searchRegion.radius;
+    results.expectedCircularArc.startAngleDeg = result.searchRegion.startAngleDeg;
+    results.expectedCircularArc.spanAngleDeg = result.searchRegion.spanAngleDeg;
+    results.fittedCircle = result.fitResult.circle;
+    results.fittedCircularArc = arcFromCircle(result.fitResult.circle);
+    results.calipers = result.calipers;
+    results.caliperResults = result.caliperResults;
+    results.candidatePoints = result.candidateEdgePoints;
+    results.usedPoints = result.inlierPoints;
+    results.ignoredPoints = result.rejectedEdgePoints;
+    results.outlierPoints = result.outlierPoints;
+    results.diagnostics = result.diagnostics;
+    results.rmsError = result.rmsError;
+    results.maxError = result.maxError;
+    results.score = result.score;
+    return results;
+}
 
 bool sameEdgePoint(const EdgePoint& a, const EdgePoint& b)
 {
@@ -103,12 +165,67 @@ FindCircleTool::FindCircleTool()
     m_params.caliperParams.selection = EdgeSelection::NearestToExpected;
     m_params.caliperParams.expectedPosition1D = 0.0;
     m_params.caliperParams.allowFallbackSelection = false;
+    m_runParams.caliperRunParams = m_params.caliperParams;
+    m_runParams.fitParams = m_params.fitParams;
+    m_runParams.minEdgeResponse = m_params.minEdgeResponse;
+    m_runParams.expectedPositionTolerance = m_params.circleExpectedPositionTolerance;
+}
+
+void FindCircleTool::setInputImage(const ImageView& image)
+{
+    m_inputImage = image;
+}
+
+const ImageView& FindCircleTool::inputImage() const
+{
+    return m_inputImage;
+}
+
+FindCircleRunParams& FindCircleTool::runParams()
+{
+    return m_runParams;
+}
+
+const FindCircleRunParams& FindCircleTool::runParams() const
+{
+    return m_runParams;
+}
+
+const FindCircleResults& FindCircleTool::results() const
+{
+    return m_results;
+}
+
+const ToolRunStatus& FindCircleTool::runStatus() const
+{
+    return m_runStatus;
+}
+
+void FindCircleTool::run()
+{
+    QElapsedTimer timer;
+    timer.start();
+
+    const FindCircleParams savedParams = m_params;
+    m_params = legacyParamsFromRunParams(m_runParams);
+    const FindCircleResult legacyResult = run(m_inputImage, searchRegionFromRunParams(m_runParams));
+    m_params = savedParams;
+
+    m_results = resultsFromLegacyResult(legacyResult);
+    m_runStatus.state = legacyResult.ok ? ToolRunState::Accept : ToolRunState::Error;
+    m_runStatus.message = legacyResult.message;
+    m_runStatus.code = legacyResult.ok ? 0 : 1;
+    m_runStatus.elapsedMs = static_cast<double>(timer.nsecsElapsed()) / 1000000.0;
 }
 
 void FindCircleTool::setParams(const FindCircleParams& params)
 {
     m_params = params;
     m_params.minEdgeResponse = std::max(0.0, m_params.minEdgeResponse);
+    m_runParams.caliperRunParams = m_params.caliperParams;
+    m_runParams.fitParams = m_params.fitParams;
+    m_runParams.minEdgeResponse = m_params.minEdgeResponse;
+    m_runParams.expectedPositionTolerance = m_params.circleExpectedPositionTolerance;
 }
 
 const FindCircleParams& FindCircleTool::params() const

@@ -2,6 +2,7 @@
 
 #include "VisionTools/CaliperTypes.h"
 #include "VisionTools/EdgePoint.h"
+#include "VisionTools/ToolTypes.h"
 #include "VisionTools/VisionTools_global.h"
 
 #include <QString>
@@ -17,6 +18,17 @@ struct VISIONTOOLS_API EllipseModel
     double radiusA = 0.0;
     double radiusB = 0.0;
     double angleDeg = 0.0;
+};
+
+struct VISIONTOOLS_API EllipticalArc
+{
+    double centerX = 0.0;
+    double centerY = 0.0;
+    double radiusA = 100.0;
+    double radiusB = 60.0;
+    double angleDeg = 0.0;
+    double startAngleDeg = 0.0;
+    double spanAngleDeg = 360.0;
 };
 
 enum class EllipseSearchDirection
@@ -142,6 +154,43 @@ struct VISIONTOOLS_API FindEllipseResult
     EllipseFitDiagnostics diagnostics;
 
     QString message;
+};
+
+struct VISIONTOOLS_API FindEllipseRunParams
+{
+    EllipticalArc expectedEllipticalArc;
+    int numCalipers = 36;
+    int numToIgnore = 0;
+    double caliperSearchLength = 40.0;
+    double caliperProjectionLength = 8.0;
+    EllipseSearchDirection searchDirection = EllipseSearchDirection::FromOutsideToInside;
+    CaliperParams caliperRunParams;
+    EllipseFitOptions fitParams;
+    double minEdgeResponse = 5.0;
+    EdgeSelection edgeSelection = EdgeSelection::Strongest;
+    bool useExpectedAsInitial = true;
+    bool enableRobustFiltering = true;
+    bool enableNonlinearRefine = true;
+};
+
+struct VISIONTOOLS_API FindEllipseResults
+{
+    FindEllipseResult rawResult;
+    EllipticalArc expectedEllipticalArc;
+    EllipseModel fittedEllipse;
+    std::vector<CaliperRegion> calipers;
+    std::vector<EdgePoint> candidatePoints;
+    std::vector<EdgePoint> usedPoints;
+    std::vector<EdgePoint> ignoredPoints;
+    std::vector<EdgePoint> outlierPoints;
+    std::vector<double> pointResiduals;
+    std::vector<double> pointWeights;
+    EllipseFitDiagnostics diagnostics;
+    double rmsError = 0.0;
+    double maxError = 0.0;
+    double score = 0.0;
+
+    bool ok() const { return rawResult.ok; }
 };
 
 } // namespace VisionTools

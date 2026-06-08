@@ -10,6 +10,9 @@ Window {
     color: "#202327"
     title: qsTr("Vision Display")
 
+    readonly property bool enableShapeMatchUi: true
+    readonly property bool enableFindToolsUi: false
+
     function shapeTemplateParams() {
         return {
             thresholdMode: thresholdModeBox.currentIndex,
@@ -26,6 +29,11 @@ Window {
             minEdgePointCount: Number(minEdgePointCountField.text)
         }
     }
+
+    function findMinResponse() { return Number(findMinResponseField.text) }
+    function findCaliperCount() { return Number(findCaliperCountField.text) }
+    function findProjectionWidth() { return Number(findProjectionWidthField.text) }
+    function findSearchLength() { return Number(findSearchLengthField.text) }
 
     Column {
         anchors.fill: parent
@@ -48,6 +56,7 @@ Window {
 
                 Button {
                     text: "Load GT"
+                    visible: enableShapeMatchUi
                     onClicked: groundTruthFileDialog.open()
                 }
 
@@ -58,36 +67,94 @@ Window {
 
                 Button {
                     text: "Edit Template ROI"
+                    visible: enableShapeMatchUi
                     onClicked: integratedController.showEditableShapeTemplateRoi()
                 }
 
                 Button {
                     text: "Build Shape Template"
+                    visible: enableShapeMatchUi
                     onClicked: integratedController.buildShapeTemplateFromCurrentModelRoiWithParams(shapeTemplateParams())
                 }
 
                 Button {
                     text: "Build Model V2"
+                    visible: enableShapeMatchUi
                     onClicked: integratedController.buildShapeTemplateV2FromCurrentModelRoiWithParams(shapeTemplateParams())
                 }
 
                 Button {
                     text: "Run Coarse Match"
+                    visible: enableShapeMatchUi
                     onClicked: integratedController.runCoarseShapeMatchWithParams(shapeTemplateParams())
                 }
 
                 Button {
                     text: "Run Coarse Match V2"
+                    visible: enableShapeMatchUi
                     onClicked: integratedController.runCoarseShapeMatchV2WithParams(shapeTemplateParams())
                 }
 
                 Button {
                     text: "Clear"
+                    visible: enableShapeMatchUi
                     onClicked: integratedController.clearShapeMatchGraphics()
                 }
 
+                Button {
+                    text: "Circle Image"
+                    visible: enableFindToolsUi
+                    onClicked: integratedController.generateCircleTestImage()
+                }
+
+                Button {
+                    text: "Ellipse Image"
+                    visible: enableFindToolsUi
+                    onClicked: integratedController.resetEllipseImage()
+                }
+
+                Button {
+                    text: "Find Line"
+                    visible: enableFindToolsUi
+                    onClicked: integratedController.runFindLineWithParams(findPolarityBox.currentIndex,
+                                                                          findMinResponse(),
+                                                                          findLineDirectionBox.currentIndex,
+                                                                          findCaliperCount(),
+                                                                          findProjectionWidth(),
+                                                                          findSearchLength())
+                }
+
+                Button {
+                    text: "Find Circle"
+                    visible: enableFindToolsUi
+                    onClicked: integratedController.runFindCircleWithParams(findPolarityBox.currentIndex,
+                                                                            findMinResponse(),
+                                                                            findCircleDirectionBox.currentIndex,
+                                                                            findCaliperCount(),
+                                                                            findProjectionWidth(),
+                                                                            findSearchLength())
+                }
+
+                Button {
+                    text: "Find Ellipse"
+                    visible: enableFindToolsUi
+                    onClicked: integratedController.runFindEllipseWithParams(findPolarityBox.currentIndex,
+                                                                             findMinResponse(),
+                                                                             findEllipseDirectionBox.currentIndex,
+                                                                             findCaliperCount(),
+                                                                             findProjectionWidth(),
+                                                                             findSearchLength(),
+                                                                             findEllipseLossBox.currentText)
+                }
+
+                Button {
+                    text: "Clear Tools"
+                    visible: enableFindToolsUi
+                    onClicked: integratedController.clearToolGraphics()
+                }
+
                 Label {
-                    width: parent.width - 1030
+                    width: parent.width - (enableShapeMatchUi ? 1030 : 720)
                     height: parent.height
                     verticalAlignment: Text.AlignVCenter
                     elide: Text.ElideRight
@@ -114,6 +181,164 @@ Window {
                     Column {
                         width: parent.width
                         spacing: 10
+
+                        Column {
+                            width: parent.width
+                            spacing: 10
+                            visible: enableFindToolsUi
+
+                            Label {
+                                width: parent.width
+                                text: "Find Tools"
+                                color: "#f0f4f8"
+                                font.pixelSize: 15
+                                font.bold: true
+                            }
+
+                            Label { text: "Polarity"; color: "#cfd6de" }
+                            ComboBox {
+                                id: findPolarityBox
+                                width: parent.width
+                                model: ["DarkToLight", "LightToDark", "Any"]
+                                currentIndex: 2
+                            }
+
+                            Label { text: "Min edge response"; color: "#cfd6de" }
+                            TextField {
+                                id: findMinResponseField
+                                width: parent.width
+                                text: "5.0"
+                                inputMethodHints: Qt.ImhFormattedNumbersOnly
+                            }
+
+                            Label { text: "Calipers"; color: "#cfd6de" }
+                            Row {
+                                width: parent.width
+                                spacing: 8
+                                TextField {
+                                    id: findCaliperCountField
+                                    width: (parent.width - parent.spacing) / 2
+                                    text: "48"
+                                    inputMethodHints: Qt.ImhDigitsOnly
+                                    validator: IntValidator { bottom: 2; top: 512 }
+                                }
+                                TextField {
+                                    id: findProjectionWidthField
+                                    width: (parent.width - parent.spacing) / 2
+                                    text: "48"
+                                    inputMethodHints: Qt.ImhFormattedNumbersOnly
+                                }
+                            }
+
+                            Label { text: "Search length"; color: "#cfd6de" }
+                            TextField {
+                                id: findSearchLengthField
+                                width: parent.width
+                                text: "120"
+                                inputMethodHints: Qt.ImhFormattedNumbersOnly
+                            }
+
+                            Label { text: "FindLine direction"; color: "#cfd6de" }
+                            ComboBox {
+                                id: findLineDirectionBox
+                                width: parent.width
+                                model: ["TopToBottom", "BottomToTop", "LeftToRight", "RightToLeft"]
+                                currentIndex: 0
+                            }
+
+                            Label { text: "FindCircle direction"; color: "#cfd6de" }
+                            ComboBox {
+                                id: findCircleDirectionBox
+                                width: parent.width
+                                model: ["Inward", "Outward"]
+                                currentIndex: 1
+                            }
+
+                            Label { text: "FindEllipse direction"; color: "#cfd6de" }
+                            ComboBox {
+                                id: findEllipseDirectionBox
+                                width: parent.width
+                                model: ["OutsideToInside", "InsideToOutside"]
+                                currentIndex: 0
+                            }
+
+                            Label { text: "FindEllipse loss"; color: "#cfd6de" }
+                            ComboBox {
+                                id: findEllipseLossBox
+                                width: parent.width
+                                model: ["Huber", "Tukey", "None"]
+                                currentIndex: 0
+                            }
+
+                            Button {
+                                width: parent.width
+                                text: "Generate Circle Image"
+                                onClicked: integratedController.generateCircleTestImage()
+                            }
+
+                            Button {
+                                width: parent.width
+                                text: "Create Circle Calipers"
+                                onClicked: integratedController.createFindCircleCalipers()
+                            }
+
+                            Button {
+                                width: parent.width
+                                text: "Run Find Circle"
+                                onClicked: integratedController.runFindCircleWithParams(findPolarityBox.currentIndex,
+                                                                                        findMinResponse(),
+                                                                                        findCircleDirectionBox.currentIndex,
+                                                                                        findCaliperCount(),
+                                                                                        findProjectionWidth(),
+                                                                                        findSearchLength())
+                            }
+
+                            Button {
+                                width: parent.width
+                                text: "Run Circle Regression"
+                                onClicked: integratedController.runFindCircleRegression()
+                            }
+
+                            Button {
+                                width: parent.width
+                                text: "Run Find Line"
+                                onClicked: integratedController.runFindLineWithParams(findPolarityBox.currentIndex,
+                                                                                      findMinResponse(),
+                                                                                      findLineDirectionBox.currentIndex,
+                                                                                      findCaliperCount(),
+                                                                                      findProjectionWidth(),
+                                                                                      findSearchLength())
+                            }
+
+                            Button {
+                                width: parent.width
+                                text: "Generate Ellipse Image"
+                                onClicked: integratedController.resetEllipseImage()
+                            }
+
+                            Button {
+                                width: parent.width
+                                text: "Run Find Ellipse"
+                                onClicked: integratedController.runFindEllipseWithParams(findPolarityBox.currentIndex,
+                                                                                         findMinResponse(),
+                                                                                         findEllipseDirectionBox.currentIndex,
+                                                                                         findCaliperCount(),
+                                                                                         findProjectionWidth(),
+                                                                                         findSearchLength(),
+                                                                                         findEllipseLossBox.currentText)
+                            }
+
+                            Button {
+                                width: parent.width
+                                text: "Clear Tool Graphics"
+                                onClicked: integratedController.clearToolGraphics()
+                            }
+                        }
+
+                        Column {
+                            width: parent.width
+                            spacing: 10
+                            visible: enableShapeMatchUi
 
                         Label {
                             width: parent.width
@@ -239,6 +464,7 @@ Window {
                             width: parent.width
                             text: "Extract Contour"
                             onClicked: integratedController.buildShapeTemplateFromCurrentModelRoiWithParams(shapeTemplateParams())
+                        }
                         }
                     }
                 }

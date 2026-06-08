@@ -1,5 +1,7 @@
 #include "VisionTools/FindEllipseTool.h"
 
+#include <QElapsedTimer>
+
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -9,6 +11,66 @@ namespace VisionTools {
 namespace {
 
 constexpr double pi = 3.14159265358979323846;
+
+FindEllipseParams legacyParamsFromRunParams(const FindEllipseRunParams& runParams)
+{
+    const EllipticalArc& arc = runParams.expectedEllipticalArc;
+    FindEllipseParams params;
+    params.centerX = arc.centerX;
+    params.centerY = arc.centerY;
+    params.radiusA = arc.radiusA;
+    params.radiusB = arc.radiusB;
+    params.angleDeg = arc.angleDeg;
+    params.startAngleDeg = arc.startAngleDeg;
+    params.spanAngleDeg = arc.spanAngleDeg;
+    params.caliperCount = std::max(5, runParams.numCalipers);
+    params.searchLength = runParams.caliperSearchLength;
+    params.projectionWidth = runParams.caliperProjectionLength;
+    params.polarity = runParams.caliperRunParams.polarity;
+    params.selection = runParams.edgeSelection;
+    params.minResponse = runParams.minEdgeResponse;
+    params.maxResidual = runParams.fitParams.maxResidual;
+    params.maxIterations = runParams.fitParams.maxIterations;
+    params.robust = runParams.fitParams.robust;
+    params.searchDirection = runParams.searchDirection;
+    params.useExpectedAsInitial = runParams.useExpectedAsInitial;
+    params.enableRobustFiltering = runParams.enableRobustFiltering;
+    params.enableNonlinearRefine = runParams.enableNonlinearRefine;
+    return params;
+}
+
+EllipticalArc arcFromModel(const EllipseModel& ellipse, double startAngleDeg, double spanAngleDeg)
+{
+    EllipticalArc arc;
+    arc.centerX = ellipse.centerX;
+    arc.centerY = ellipse.centerY;
+    arc.radiusA = ellipse.radiusA;
+    arc.radiusB = ellipse.radiusB;
+    arc.angleDeg = ellipse.angleDeg;
+    arc.startAngleDeg = startAngleDeg;
+    arc.spanAngleDeg = spanAngleDeg;
+    return arc;
+}
+
+FindEllipseResults resultsFromLegacyResult(const FindEllipseResult& result)
+{
+    FindEllipseResults results;
+    results.rawResult = result;
+    results.expectedEllipticalArc = arcFromModel(result.expectedEllipse, 0.0, 360.0);
+    results.fittedEllipse = result.fittedEllipse;
+    results.calipers = result.calipers;
+    results.candidatePoints = result.caliperHitPoints;
+    results.usedPoints = result.inlierPoints;
+    results.ignoredPoints = result.outlierPoints;
+    results.outlierPoints = result.outlierPoints;
+    results.pointResiduals = result.pointResiduals;
+    results.pointWeights = result.pointWeights;
+    results.diagnostics = result.diagnostics;
+    results.rmsError = result.rmsError;
+    results.maxError = result.maxError;
+    results.score = result.score;
+    return results;
+}
 
 double degToRad(double degrees)
 {
@@ -172,7 +234,78 @@ void updateDiagnostics(FindEllipseResult* result, const FindEllipseParams& param
 
 } // namespace
 
-FindEllipseTool::FindEllipseTool() = default;
+FindEllipseTool::FindEllipseTool()
+{
+    m_runParams.expectedEllipticalArc.centerX = m_params.centerX;
+    m_runParams.expectedEllipticalArc.centerY = m_params.centerY;
+    m_runParams.expectedEllipticalArc.radiusA = m_params.radiusA;
+    m_runParams.expectedEllipticalArc.radiusB = m_params.radiusB;
+    m_runParams.expectedEllipticalArc.angleDeg = m_params.angleDeg;
+    m_runParams.expectedEllipticalArc.startAngleDeg = m_params.startAngleDeg;
+    m_runParams.expectedEllipticalArc.spanAngleDeg = m_params.spanAngleDeg;
+    m_runParams.numCalipers = m_params.caliperCount;
+    m_runParams.caliperSearchLength = m_params.searchLength;
+    m_runParams.caliperProjectionLength = m_params.projectionWidth;
+    m_runParams.caliperRunParams.polarity = m_params.polarity;
+    m_runParams.edgeSelection = m_params.selection;
+    m_runParams.minEdgeResponse = m_params.minResponse;
+    m_runParams.fitParams.maxResidual = m_params.maxResidual;
+    m_runParams.fitParams.maxIterations = m_params.maxIterations;
+    m_runParams.fitParams.robust = m_params.robust;
+    m_runParams.searchDirection = m_params.searchDirection;
+    m_runParams.useExpectedAsInitial = m_params.useExpectedAsInitial;
+    m_runParams.enableRobustFiltering = m_params.enableRobustFiltering;
+    m_runParams.enableNonlinearRefine = m_params.enableNonlinearRefine;
+}
+
+void FindEllipseTool::setInputImage(const ImageView& image)
+{
+    m_inputImage = image;
+}
+
+const ImageView& FindEllipseTool::inputImage() const
+{
+    return m_inputImage;
+}
+
+FindEllipseRunParams& FindEllipseTool::runParams()
+{
+    return m_runParams;
+}
+
+const FindEllipseRunParams& FindEllipseTool::runParams() const
+{
+    return m_runParams;
+}
+
+const FindEllipseResults& FindEllipseTool::results() const
+{
+    return m_results;
+}
+
+const ToolRunStatus& FindEllipseTool::runStatus() const
+{
+    return m_runStatus;
+}
+
+void FindEllipseTool::run()
+{
+    QElapsedTimer timer;
+    timer.start();
+
+    const FindEllipseParams savedParams = m_params;
+    m_params = legacyParamsFromRunParams(m_runParams);
+    const FindEllipseResult legacyResult = run(m_inputImage);
+    m_params = savedParams;
+
+    m_results = resultsFromLegacyResult(legacyResult);
+    m_results.expectedEllipticalArc.startAngleDeg = m_runParams.expectedEllipticalArc.startAngleDeg;
+    m_results.expectedEllipticalArc.spanAngleDeg = m_runParams.expectedEllipticalArc.spanAngleDeg;
+    m_runStatus.state = legacyResult.ok ? ToolRunState::Accept : ToolRunState::Error;
+    m_runStatus.message = legacyResult.message;
+    m_runStatus.code = legacyResult.ok ? 0 : 1;
+    m_runStatus.elapsedMs = static_cast<double>(timer.nsecsElapsed()) / 1000000.0;
+}
 
 void FindEllipseTool::setParams(const FindEllipseParams& params)
 {
@@ -194,6 +327,26 @@ void FindEllipseTool::setParams(const FindEllipseParams& params)
     m_params.robust.tukeyC = std::max(0.0, m_params.robust.tukeyC);
     m_params.robust.irlsIterations = std::max(0, m_params.robust.irlsIterations);
     m_params.robust.minWeight = std::clamp(m_params.robust.minWeight, 0.0, 1.0);
+    m_runParams.expectedEllipticalArc.centerX = m_params.centerX;
+    m_runParams.expectedEllipticalArc.centerY = m_params.centerY;
+    m_runParams.expectedEllipticalArc.radiusA = m_params.radiusA;
+    m_runParams.expectedEllipticalArc.radiusB = m_params.radiusB;
+    m_runParams.expectedEllipticalArc.angleDeg = m_params.angleDeg;
+    m_runParams.expectedEllipticalArc.startAngleDeg = m_params.startAngleDeg;
+    m_runParams.expectedEllipticalArc.spanAngleDeg = m_params.spanAngleDeg;
+    m_runParams.numCalipers = m_params.caliperCount;
+    m_runParams.caliperSearchLength = m_params.searchLength;
+    m_runParams.caliperProjectionLength = m_params.projectionWidth;
+    m_runParams.caliperRunParams.polarity = m_params.polarity;
+    m_runParams.edgeSelection = m_params.selection;
+    m_runParams.minEdgeResponse = m_params.minResponse;
+    m_runParams.fitParams.maxResidual = m_params.maxResidual;
+    m_runParams.fitParams.maxIterations = m_params.maxIterations;
+    m_runParams.fitParams.robust = m_params.robust;
+    m_runParams.searchDirection = m_params.searchDirection;
+    m_runParams.useExpectedAsInitial = m_params.useExpectedAsInitial;
+    m_runParams.enableRobustFiltering = m_params.enableRobustFiltering;
+    m_runParams.enableNonlinearRefine = m_params.enableNonlinearRefine;
 }
 
 const FindEllipseParams& FindEllipseTool::params() const

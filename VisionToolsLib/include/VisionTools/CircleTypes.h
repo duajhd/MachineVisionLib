@@ -2,6 +2,7 @@
 
 #include "VisionTools/CaliperTypes.h"
 #include "VisionTools/EdgePoint.h"
+#include "VisionTools/ToolTypes.h"
 #include "VisionTools/VisionTools_global.h"
 
 #include <QString>
@@ -34,6 +35,15 @@ struct VISIONTOOLS_API CircleModel
     double centerX = 0.0;
     double centerY = 0.0;
     double radius = 0.0;
+};
+
+struct VISIONTOOLS_API CircleArc
+{
+    double centerX = 0.0;
+    double centerY = 0.0;
+    double radius = 0.0;
+    double startAngleDeg = 0.0;
+    double spanAngleDeg = 360.0;
 };
 
 struct VISIONTOOLS_API CircleFitParams
@@ -122,6 +132,40 @@ struct VISIONTOOLS_API FindCircleResult
     CircleFitResult fitResult;
     FindCircleDiagnosticSummary diagnostics;
     QString message;
+};
+
+struct VISIONTOOLS_API FindCircleRunParams
+{
+    CircleArc expectedCircularArc;
+    int numCalipers = 48;
+    int numToIgnore = 0;
+    double caliperSearchLength = 120.0;
+    double caliperProjectionLength = 48.0;
+    CircleSearchDirection searchDirection = CircleSearchDirection::Outward;
+    CaliperParams caliperRunParams;
+    CircleFitParams fitParams;
+    double minEdgeResponse = 0.0;
+    double expectedPositionTolerance = 0.0;
+};
+
+struct VISIONTOOLS_API FindCircleResults
+{
+    FindCircleResult rawResult;
+    CircleArc expectedCircularArc;
+    CircleArc fittedCircularArc;
+    CircleModel fittedCircle;
+    std::vector<CaliperRegion> calipers;
+    std::vector<CaliperResult> caliperResults;
+    std::vector<EdgePoint> candidatePoints;
+    std::vector<EdgePoint> usedPoints;
+    std::vector<EdgePoint> ignoredPoints;
+    std::vector<EdgePoint> outlierPoints;
+    FindCircleDiagnosticSummary diagnostics;
+    double rmsError = 0.0;
+    double maxError = 0.0;
+    double score = 0.0;
+
+    bool ok() const { return rawResult.ok; }
 };
 
 } // namespace VisionTools

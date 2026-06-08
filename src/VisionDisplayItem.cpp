@@ -3711,7 +3711,7 @@ void VisionDisplayItem::rebuildEditableCalipers(const QString& toolId, bool requ
         const double innerRadius = std::max(1.0, array.radius - halfSearchLength);
         const double outerRadius = array.radius + halfSearchLength;
 
-        GraphicObject outerCircle = baseToolGraphic(toolId, toolId + QStringLiteral("_editable_outer_circle"), QStringLiteral("EditableCircleCalipers"), GraphicType::Arc, QColor(80, 220, 255));
+        GraphicObject outerCircle = baseToolGraphic(toolId, toolId + QStringLiteral("_editable_outer_circle"), QStringLiteral("EditableCircleCalipers"), GraphicType::Arc, QColor(150, 165, 180));
         outerCircle.center = array.center;
         outerCircle.radius = outerRadius;
         outerCircle.startAngleDeg = 0.0;
@@ -3719,7 +3719,7 @@ void VisionDisplayItem::rebuildEditableCalipers(const QString& toolId, bool requ
         outerCircle.style.lineWidth = 1.3;
         addToolGraphic(outerCircle, false);
 
-        GraphicObject innerCircle = baseToolGraphic(toolId, toolId + QStringLiteral("_editable_inner_circle"), QStringLiteral("EditableCircleCalipers"), GraphicType::Arc, QColor(80, 220, 255));
+        GraphicObject innerCircle = baseToolGraphic(toolId, toolId + QStringLiteral("_editable_inner_circle"), QStringLiteral("EditableCircleCalipers"), GraphicType::Arc, QColor(150, 165, 180));
         innerCircle.center = array.center;
         innerCircle.radius = innerRadius;
         innerCircle.startAngleDeg = 0.0;
@@ -3732,6 +3732,7 @@ void VisionDisplayItem::rebuildEditableCalipers(const QString& toolId, bool requ
         circle.radius = array.radius;
         circle.startAngleDeg = 0.0;
         circle.spanAngleDeg = 360.0;
+        circle.style.lineWidth = 2.4;
         addToolGraphic(circle, false);
 
         for (int i = 0; i < array.count; ++i) {

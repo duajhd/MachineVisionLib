@@ -75,6 +75,8 @@ constexpr char shapeMatchToolId[] = "ShapeMatch_1";
 constexpr char shapeMatchV2ToolId[] = "ShapeMatchV2_1";
 constexpr double pyramidLevel3StrongEdgeLowScale = 1.5;
 constexpr double pyramidLevel3StrongEdgeHighScale = 1.5;
+constexpr double pyramidLevel3SimilarSideRatioMin = 0.75;
+constexpr double pyramidLevel3SimilarSideRatioMax = 1.35;
 
 VisionTools::RobustLossType robustLossFromName(const QString& lossType)
 {
@@ -197,6 +199,14 @@ QString shapeMatchReportDir()
     QDir dir(baseDir);
     dir.mkpath(QStringLiteral("shape_match/reports"));
     return dir.filePath(QStringLiteral("shape_match/reports"));
+}
+
+QString toolReportDir()
+{
+    QString baseDir = QDir::currentPath();
+    QDir dir(baseDir);
+    dir.mkpath(QStringLiteral("tool_reports"));
+    return dir.filePath(QStringLiteral("tool_reports"));
 }
 
 VisionTools::Matching::ShapeMatch::ShapeMatchParams uiShapeMatchParams(const QVariantMap& overrides = QVariantMap())
@@ -515,6 +525,31 @@ struct PyramidLevel3DebugImages
     int searchRoiCount = 0;
 };
 
+bool level3RatioInRange(double value, double reference, double minRatio, double maxRatio)
+{
+    if (!std::isfinite(value) || !std::isfinite(reference) || reference <= 1.0e-9) {
+        return false;
+    }
+    const double ratio = value / reference;
+    return ratio >= minRatio && ratio <= maxRatio;
+}
+
+bool level3RectangleSizeSimilar(const VisionTools::Matching::ShapeMatch::Rectangle2f& candidate,
+                                const VisionTools::Matching::ShapeMatch::Rectangle2f& reference)
+{
+    using namespace VisionTools::Matching::ShapeMatch;
+    return candidate.isValid()
+        && reference.isValid()
+        && level3RatioInRange(rectangle2LongSide(candidate),
+                              rectangle2LongSide(reference),
+                              pyramidLevel3SimilarSideRatioMin,
+                              pyramidLevel3SimilarSideRatioMax)
+        && level3RatioInRange(rectangle2ShortSide(candidate),
+                              rectangle2ShortSide(reference),
+                              pyramidLevel3SimilarSideRatioMin,
+                              pyramidLevel3SimilarSideRatioMax);
+}
+
 PyramidLevel3DebugImages makePyramidLevel3DebugImages(
     const cv::Mat& gray0,
     const VisionTools::Matching::ShapeMatch::ShapeMatchParams& params,
@@ -577,10 +612,9 @@ PyramidLevel3DebugImages makePyramidLevel3DebugImages(
         : makeRectangle2FromAxisAlignedRect(templateModel.bbox0);
     const Scale2D level0ToLevel3{static_cast<double>(images.gray3.cols) / std::max(1, gray0.cols),
                                  static_cast<double>(images.gray3.rows) / std::max(1, gray0.rows)};
+    const Rectangle2f templateRect3 = mapRectangle2ByCorners(templateRect0, level0ToLevel3);
     const double templateAreaL3 = rectangle2Area(templateRect0) * level0ToLevel3.areaScale();
     const double minAreaL3 = templateAreaL3 * options.minLevel3RectangleAreaRatio;
-    const double templateLongL3 = rectangle2LongSide(templateRect0) * std::max(level0ToLevel3.sx, level0ToLevel3.sy);
-    const int roiPadding = static_cast<int>(std::ceil(templateLongL3 * 0.5 + 4.0));
 
     cv::Mat edgeWork = images.edgeBinary3.clone();
     std::vector<std::vector<cv::Point>> contours;
@@ -597,12 +631,29 @@ PyramidLevel3DebugImages makePyramidLevel3DebugImages(
         if (!rect.isValid() || rectangle2Area(rect) < minAreaL3) {
             continue;
         }
-        cv::Rect roi = cv::boundingRect(rectangle2Corners(rect));
-        roi = Geometry::clipRect(Geometry::inflateRect(roi, roiPadding), images.gray3.size());
+        const std::vector<cv::Point2f> corners = rectangle2Corners(rect);
+        const cv::Rect roi = Geometry::clipRect(cv::boundingRect(corners), images.gray3.size());
         if (roi.empty()) {
             continue;
         }
-        cv::rectangle(images.edgeSearchRoi3, roi, cv::Scalar(0, 255, 0), 1, cv::LINE_8);
+        for (int i = 0; i < static_cast<int>(corners.size()); ++i) {
+            const cv::Point2f& a = corners[static_cast<size_t>(i)];
+            const cv::Point2f& b = corners[static_cast<size_t>((i + 1) % corners.size())];
+            cv::line(images.edgeSearchRoi3,
+                     cv::Point(cvRound(a.x), cvRound(a.y)),
+                     cv::Point(cvRound(b.x), cvRound(b.y)),
+                     cv::Scalar(0, 255, 0),
+                     1,
+                     cv::LINE_AA);
+        }
+        if (level3RectangleSizeSimilar(rect, templateRect3)) {
+            cv::circle(images.edgeSearchRoi3,
+                       cv::Point(cvRound(rect.center.x), cvRound(rect.center.y)),
+                       2,
+                       cv::Scalar(255, 200, 40),
+                       cv::FILLED,
+                       cv::LINE_AA);
+        }
         ++images.searchRoiCount;
     }
     return images;
@@ -1013,6 +1064,664 @@ bool saveCoarseFailureReport(const QString& message,
     report.insert(QStringLiteral("hasTemplate"), hasTemplate);
     report.insert(QStringLiteral("templateRoi0"), rectToJson(templateRoi));
     const QString path = defaultShapeMatchReportPath();
+    if (reportPath) {
+        *reportPath = path;
+    }
+    QString error;
+    const bool ok = saveJsonObject(path, report, &error);
+    if (!ok && errorMessage) {
+        *errorMessage = error;
+    }
+    return ok;
+}
+
+QString defaultToolReportPath(const QString& fileName)
+{
+    return QDir(toolReportDir()).filePath(fileName);
+}
+
+QString edgePolarityName(VisionTools::EdgePolarity polarity);
+QString edgeSelectionName(VisionTools::EdgeSelection selection);
+
+QJsonObject edgePointToJson(const VisionTools::EdgePoint& point)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("x"), point.x);
+    object.insert(QStringLiteral("y"), point.y);
+    object.insert(QStringLiteral("nx"), point.nx);
+    object.insert(QStringLiteral("ny"), point.ny);
+    object.insert(QStringLiteral("response"), point.response);
+    object.insert(QStringLiteral("position1D"), point.position1D);
+    object.insert(QStringLiteral("subIndex"), point.subIndex);
+    object.insert(QStringLiteral("valid"), point.valid);
+    return object;
+}
+
+bool sameEdgePoint(const VisionTools::EdgePoint& a, const VisionTools::EdgePoint& b)
+{
+    return std::abs(a.x - b.x) < 1.0e-6
+        && std::abs(a.y - b.y) < 1.0e-6
+        && std::abs(a.position1D - b.position1D) < 1.0e-6;
+}
+
+bool containsEdgePoint(const std::vector<VisionTools::EdgePoint>& points, const VisionTools::EdgePoint& edge)
+{
+    return std::any_of(points.begin(), points.end(), [&](const VisionTools::EdgePoint& point) {
+        return sameEdgePoint(point, edge);
+    });
+}
+
+QJsonArray edgePointsToJson(const std::vector<VisionTools::EdgePoint>& points,
+                            const std::vector<VisionTools::EdgePoint>& inliers = {},
+                            const std::vector<VisionTools::EdgePoint>& outliers = {})
+{
+    QJsonArray array;
+    for (const VisionTools::EdgePoint& point : points) {
+        QJsonObject object = edgePointToJson(point);
+        object.insert(QStringLiteral("inlier"), containsEdgePoint(inliers, point));
+        object.insert(QStringLiteral("outlier"), containsEdgePoint(outliers, point));
+        array.append(object);
+    }
+    return array;
+}
+
+QJsonObject caliperRegionToJson(const VisionTools::CaliperRegion& region)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("centerX"), region.centerX);
+    object.insert(QStringLiteral("centerY"), region.centerY);
+    object.insert(QStringLiteral("length"), region.length);
+    object.insert(QStringLiteral("width"), region.width);
+    object.insert(QStringLiteral("angleDeg"), region.angleDeg);
+    return object;
+}
+
+QJsonObject caliperParamsToJson(const VisionTools::CaliperParams& params)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("sampleCount"), params.sampleCount);
+    object.insert(QStringLiteral("projectionCount"), params.projectionCount);
+    object.insert(QStringLiteral("smoothingSigma"), params.smoothingSigma);
+    object.insert(QStringLiteral("minResponse"), params.minResponse);
+    object.insert(QStringLiteral("polarity"), edgePolarityName(params.polarity));
+    object.insert(QStringLiteral("selection"), edgeSelectionName(params.selection));
+    object.insert(QStringLiteral("fallbackSelection"), edgeSelectionName(params.fallbackSelection));
+    object.insert(QStringLiteral("expectedPosition1D"), params.expectedPosition1D);
+    object.insert(QStringLiteral("maxPositionDeviation"), params.maxPositionDeviation);
+    object.insert(QStringLiteral("allowFallbackSelection"), params.allowFallbackSelection);
+    object.insert(QStringLiteral("enableSubpixel"), params.enableSubpixel);
+    return object;
+}
+
+QJsonObject inputImageToJson(const QImage& image, const QString& imageKind)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("valid"), !image.isNull());
+    object.insert(QStringLiteral("width"), image.isNull() ? 0 : image.width());
+    object.insert(QStringLiteral("height"), image.isNull() ? 0 : image.height());
+    object.insert(QStringLiteral("kind"), imageKind);
+    object.insert(QStringLiteral("format"), image.isNull() ? QString() : QString::number(static_cast<int>(image.format())));
+    return object;
+}
+
+QJsonObject runStatusToJson(bool ok, const QString& message)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("state"), ok ? QStringLiteral("Accept") : QStringLiteral("Error"));
+    object.insert(QStringLiteral("ok"), ok);
+    object.insert(QStringLiteral("code"), ok ? 0 : 1);
+    object.insert(QStringLiteral("message"), message);
+    return object;
+}
+
+QJsonObject lineFitParamsToJson(const VisionTools::LineFitParams& params)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("maxResidual"), params.maxResidual);
+    object.insert(QStringLiteral("minInlierCount"), params.minInlierCount);
+    object.insert(QStringLiteral("enableRansac"), params.enableRansac);
+    object.insert(QStringLiteral("ransacIterations"), params.ransacIterations);
+    object.insert(QStringLiteral("ransacResidual"), params.ransacResidual);
+    object.insert(QStringLiteral("enableHuber"), params.enableHuber);
+    object.insert(QStringLiteral("huberDelta"), params.huberDelta);
+    object.insert(QStringLiteral("robustIterations"), params.robustIterations);
+    return object;
+}
+
+QJsonObject circleFitParamsToJson(const VisionTools::CircleFitParams& params)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("maxResidual"), params.maxResidual);
+    object.insert(QStringLiteral("minInlierCount"), params.minInlierCount);
+    object.insert(QStringLiteral("maxIterations"), params.maxIterations);
+    object.insert(QStringLiteral("damping"), params.damping);
+    object.insert(QStringLiteral("enableRansac"), params.enableRansac);
+    object.insert(QStringLiteral("ransacIterations"), params.ransacIterations);
+    object.insert(QStringLiteral("ransacResidual"), params.ransacResidual);
+    object.insert(QStringLiteral("enableHuber"), params.enableHuber);
+    object.insert(QStringLiteral("huberDelta"), params.huberDelta);
+    return object;
+}
+
+QJsonObject ellipseRobustOptionsToJson(const VisionTools::EllipseRobustOptions& robust, const QString& robustName)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("lossType"), robustName);
+    object.insert(QStringLiteral("huberDelta"), robust.huberDelta);
+    object.insert(QStringLiteral("tukeyC"), robust.tukeyC);
+    object.insert(QStringLiteral("irlsIterations"), robust.irlsIterations);
+    object.insert(QStringLiteral("minWeight"), robust.minWeight);
+    return object;
+}
+
+QJsonArray caliperResultsToJson(const std::vector<VisionTools::CaliperRegion>& regions,
+                                const std::vector<VisionTools::CaliperResult>& results,
+                                const std::vector<VisionTools::EdgePoint>& inliers,
+                                const std::vector<VisionTools::EdgePoint>& outliers)
+{
+    QJsonArray array;
+    const int count = std::max(static_cast<int>(regions.size()), static_cast<int>(results.size()));
+    for (int i = 0; i < count; ++i) {
+        QJsonObject object;
+        object.insert(QStringLiteral("index"), i);
+        if (i < static_cast<int>(regions.size())) {
+            object.insert(QStringLiteral("region"), caliperRegionToJson(regions[static_cast<size_t>(i)]));
+        }
+        if (i < static_cast<int>(results.size())) {
+            const VisionTools::CaliperResult& result = results[static_cast<size_t>(i)];
+            object.insert(QStringLiteral("ok"), result.ok);
+            object.insert(QStringLiteral("message"), result.message);
+            object.insert(QStringLiteral("candidateCount"), static_cast<int>(result.candidates.size()));
+            object.insert(QStringLiteral("selectedCount"), static_cast<int>(result.selectedEdges.size()));
+            object.insert(QStringLiteral("selectedByFallback"), result.selectedByFallback);
+            object.insert(QStringLiteral("candidates"), edgePointsToJson(result.candidates, inliers, outliers));
+            object.insert(QStringLiteral("selectedEdges"), edgePointsToJson(result.selectedEdges, inliers, outliers));
+        }
+        array.append(object);
+    }
+    return array;
+}
+
+QJsonArray lineResidualsToJson(const VisionTools::LineModel& line,
+                               const std::vector<VisionTools::EdgePoint>& points,
+                               const std::vector<VisionTools::EdgePoint>& inliers,
+                               const std::vector<VisionTools::EdgePoint>& outliers)
+{
+    QJsonArray array;
+    for (const VisionTools::EdgePoint& point : points) {
+        QJsonObject object = edgePointToJson(point);
+        const double residual = std::abs(line.nx * point.x + line.ny * point.y - line.rho);
+        object.insert(QStringLiteral("residual"), residual);
+        object.insert(QStringLiteral("inlier"), containsEdgePoint(inliers, point));
+        object.insert(QStringLiteral("outlier"), containsEdgePoint(outliers, point));
+        array.append(object);
+    }
+    return array;
+}
+
+QJsonArray circleResidualsToJson(const VisionTools::CircleModel& circle,
+                                 const std::vector<VisionTools::EdgePoint>& points,
+                                 const std::vector<VisionTools::EdgePoint>& inliers,
+                                 const std::vector<VisionTools::EdgePoint>& outliers)
+{
+    QJsonArray array;
+    for (const VisionTools::EdgePoint& point : points) {
+        QJsonObject object = edgePointToJson(point);
+        const double dx = point.x - circle.centerX;
+        const double dy = point.y - circle.centerY;
+        object.insert(QStringLiteral("radiusFromCenter"), std::sqrt(dx * dx + dy * dy));
+        object.insert(QStringLiteral("residual"), std::sqrt(dx * dx + dy * dy) - circle.radius);
+        object.insert(QStringLiteral("inlier"), containsEdgePoint(inliers, point));
+        object.insert(QStringLiteral("outlier"), containsEdgePoint(outliers, point));
+        array.append(object);
+    }
+    return array;
+}
+
+QJsonObject lineSearchRegionToJson(const VisionTools::LineSearchRegion& region)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("centerX"), region.centerX);
+    object.insert(QStringLiteral("centerY"), region.centerY);
+    object.insert(QStringLiteral("length"), region.length);
+    object.insert(QStringLiteral("searchLength"), region.searchLength);
+    object.insert(QStringLiteral("angleDeg"), region.angleDeg);
+    object.insert(QStringLiteral("searchDirectionAngleDeg"), region.searchDirectionAngleDeg);
+    object.insert(QStringLiteral("caliperCount"), region.caliperCount);
+    object.insert(QStringLiteral("caliperWidth"), region.caliperWidth);
+    return object;
+}
+
+QJsonObject circleSearchRegionToJson(const VisionTools::CircleSearchRegion& region)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("centerX"), region.centerX);
+    object.insert(QStringLiteral("centerY"), region.centerY);
+    object.insert(QStringLiteral("radius"), region.radius);
+    object.insert(QStringLiteral("searchLength"), region.searchLength);
+    object.insert(QStringLiteral("caliperWidth"), region.caliperWidth);
+    object.insert(QStringLiteral("startAngleDeg"), region.startAngleDeg);
+    object.insert(QStringLiteral("spanAngleDeg"), region.spanAngleDeg);
+    object.insert(QStringLiteral("caliperCount"), region.caliperCount);
+    object.insert(QStringLiteral("searchDirection"), region.searchDirection == VisionTools::CircleSearchDirection::Inward
+                      ? QStringLiteral("Inward")
+                      : QStringLiteral("Outward"));
+    return object;
+}
+
+QJsonObject lineModelToJson(const VisionTools::LineModel& line)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("theta"), line.theta);
+    object.insert(QStringLiteral("rho"), line.rho);
+    object.insert(QStringLiteral("x1"), line.x1);
+    object.insert(QStringLiteral("y1"), line.y1);
+    object.insert(QStringLiteral("x2"), line.x2);
+    object.insert(QStringLiteral("y2"), line.y2);
+    object.insert(QStringLiteral("nx"), line.nx);
+    object.insert(QStringLiteral("ny"), line.ny);
+    return object;
+}
+
+QJsonObject circleModelToJson(const VisionTools::CircleModel& circle)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("centerX"), circle.centerX);
+    object.insert(QStringLiteral("centerY"), circle.centerY);
+    object.insert(QStringLiteral("radius"), circle.radius);
+    return object;
+}
+
+QJsonObject ellipseModelToJson(const VisionTools::EllipseModel& ellipse)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("centerX"), ellipse.centerX);
+    object.insert(QStringLiteral("centerY"), ellipse.centerY);
+    object.insert(QStringLiteral("radiusA"), ellipse.radiusA);
+    object.insert(QStringLiteral("radiusB"), ellipse.radiusB);
+    object.insert(QStringLiteral("angleDeg"), ellipse.angleDeg);
+    return object;
+}
+
+QJsonArray doubleVectorToJson(const std::vector<double>& values)
+{
+    QJsonArray array;
+    for (double value : values) {
+        array.append(value);
+    }
+    return array;
+}
+
+QJsonArray ellipsePointEvaluationsToJson(const VisionTools::FindEllipseResult& result)
+{
+    QJsonArray array;
+    for (int i = 0; i < static_cast<int>(result.inputPoints.size()); ++i) {
+        const VisionTools::EdgePoint& point = result.inputPoints[static_cast<size_t>(i)];
+        QJsonObject object = edgePointToJson(point);
+        object.insert(QStringLiteral("residual"),
+                      i < static_cast<int>(result.pointResiduals.size()) ? result.pointResiduals[static_cast<size_t>(i)] : 0.0);
+        object.insert(QStringLiteral("weight"),
+                      i < static_cast<int>(result.pointWeights.size()) ? result.pointWeights[static_cast<size_t>(i)] : 1.0);
+        object.insert(QStringLiteral("inlier"), containsEdgePoint(result.inlierPoints, point));
+        object.insert(QStringLiteral("outlier"), containsEdgePoint(result.outlierPoints, point));
+        array.append(object);
+    }
+    return array;
+}
+
+bool saveFindLineReport(const VisionTools::FindLineResult& result,
+                        const VisionTools::FindLineParams& params,
+                        const QImage& image,
+                        const QString& imageKind,
+                        QString* reportPath,
+                        QString* errorMessage)
+{
+    QJsonObject report;
+    report.insert(QStringLiteral("type"), QStringLiteral("FindLineRunReport"));
+    report.insert(QStringLiteral("version"), 1);
+    report.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    report.insert(QStringLiteral("toolName"), QStringLiteral("FindLine"));
+    report.insert(QStringLiteral("imageWidth"), image.isNull() ? 0 : image.width());
+    report.insert(QStringLiteral("imageHeight"), image.isNull() ? 0 : image.height());
+    report.insert(QStringLiteral("imageKind"), imageKind);
+    report.insert(QStringLiteral("ok"), result.ok);
+    report.insert(QStringLiteral("message"), result.message);
+    report.insert(QStringLiteral("inputImage"), inputImageToJson(image, imageKind));
+    report.insert(QStringLiteral("runStatus"), runStatusToJson(result.ok, result.message));
+    report.insert(QStringLiteral("searchRegion"), lineSearchRegionToJson(result.searchRegion));
+    QJsonObject paramsJson;
+    paramsJson.insert(QStringLiteral("caliper"), caliperParamsToJson(params.caliperParams));
+    paramsJson.insert(QStringLiteral("minEdgeResponse"), params.minEdgeResponse);
+    const QJsonObject fitParams = lineFitParamsToJson(params.fitParams);
+    paramsJson.insert(QStringLiteral("fit"), fitParams);
+    report.insert(QStringLiteral("params"), paramsJson);
+    QJsonObject runParams;
+    QJsonObject expectedLineSegment;
+    const double angleRad = result.searchRegion.angleDeg * pi / 180.0;
+    const double dx = std::cos(angleRad) * result.searchRegion.length * 0.5;
+    const double dy = std::sin(angleRad) * result.searchRegion.length * 0.5;
+    expectedLineSegment.insert(QStringLiteral("x1"), result.searchRegion.centerX - dx);
+    expectedLineSegment.insert(QStringLiteral("y1"), result.searchRegion.centerY - dy);
+    expectedLineSegment.insert(QStringLiteral("x2"), result.searchRegion.centerX + dx);
+    expectedLineSegment.insert(QStringLiteral("y2"), result.searchRegion.centerY + dy);
+    runParams.insert(QStringLiteral("expectedLineSegment"), expectedLineSegment);
+    runParams.insert(QStringLiteral("numCalipers"), result.searchRegion.caliperCount);
+    runParams.insert(QStringLiteral("numToIgnore"), 0);
+    runParams.insert(QStringLiteral("caliperSearchLength"), result.searchRegion.searchLength);
+    runParams.insert(QStringLiteral("caliperProjectionLength"), result.searchRegion.caliperWidth);
+    runParams.insert(QStringLiteral("searchDirectionAngleDeg"), result.searchRegion.searchDirectionAngleDeg);
+    runParams.insert(QStringLiteral("caliperRunParams"), caliperParamsToJson(params.caliperParams));
+    runParams.insert(QStringLiteral("fitParams"), fitParams);
+    runParams.insert(QStringLiteral("minEdgeResponse"), params.minEdgeResponse);
+    report.insert(QStringLiteral("runParams"), runParams);
+    report.insert(QStringLiteral("calipers"), caliperResultsToJson(result.calipers, result.caliperResults, result.inlierPoints, result.outlierPoints));
+    QJsonObject fit;
+    fit.insert(QStringLiteral("ok"), result.fitResult.ok);
+    fit.insert(QStringLiteral("message"), result.fitResult.message);
+    fit.insert(QStringLiteral("line"), lineModelToJson(result.fitResult.line));
+    fit.insert(QStringLiteral("rmsError"), result.fitResult.rmsError);
+    fit.insert(QStringLiteral("maxError"), result.fitResult.maxError);
+    fit.insert(QStringLiteral("score"), result.fitResult.score);
+    fit.insert(QStringLiteral("inputCount"), static_cast<int>(result.inputPoints.size()));
+    fit.insert(QStringLiteral("inlierCount"), static_cast<int>(result.inlierPoints.size()));
+    fit.insert(QStringLiteral("outlierCount"), static_cast<int>(result.outlierPoints.size()));
+    fit.insert(QStringLiteral("pointResiduals"), lineResidualsToJson(result.fitResult.line, result.inputPoints, result.inlierPoints, result.outlierPoints));
+    report.insert(QStringLiteral("fit"), fit);
+    report.insert(QStringLiteral("selectedEdges"), edgePointsToJson(result.edgePoints, result.inlierPoints, result.outlierPoints));
+    report.insert(QStringLiteral("inliers"), edgePointsToJson(result.inlierPoints, result.inlierPoints, result.outlierPoints));
+    report.insert(QStringLiteral("outliers"), edgePointsToJson(result.outlierPoints, result.inlierPoints, result.outlierPoints));
+    QJsonObject results;
+    results.insert(QStringLiteral("fittedLine"), lineModelToJson(result.fitResult.line));
+    results.insert(QStringLiteral("searchRegion"), lineSearchRegionToJson(result.searchRegion));
+    results.insert(QStringLiteral("calipers"), report.value(QStringLiteral("calipers")));
+    results.insert(QStringLiteral("candidatePoints"), edgePointsToJson(result.edgePoints, result.inlierPoints, result.outlierPoints));
+    results.insert(QStringLiteral("usedPoints"), edgePointsToJson(result.inlierPoints, result.inlierPoints, result.outlierPoints));
+    results.insert(QStringLiteral("ignoredPoints"), edgePointsToJson(result.outlierPoints, result.inlierPoints, result.outlierPoints));
+    results.insert(QStringLiteral("outlierPoints"), edgePointsToJson(result.outlierPoints, result.inlierPoints, result.outlierPoints));
+    results.insert(QStringLiteral("rmsError"), result.rmsError);
+    results.insert(QStringLiteral("maxError"), result.maxError);
+    results.insert(QStringLiteral("score"), result.score);
+    results.insert(QStringLiteral("fit"), fit);
+    report.insert(QStringLiteral("results"), results);
+
+    const QString path = defaultToolReportPath(QStringLiteral("latest_find_line_report.json"));
+    if (reportPath) {
+        *reportPath = path;
+    }
+    QString error;
+    const bool ok = saveJsonObject(path, report, &error);
+    if (!ok && errorMessage) {
+        *errorMessage = error;
+    }
+    return ok;
+}
+
+bool saveFindCircleReport(const VisionTools::FindCircleResult& result,
+                          const VisionTools::FindCircleParams& params,
+                          const QImage& image,
+                          const QString& imageKind,
+                          QString* reportPath,
+                          QString* errorMessage)
+{
+    QJsonObject report;
+    report.insert(QStringLiteral("type"), QStringLiteral("FindCircleRunReport"));
+    report.insert(QStringLiteral("version"), 1);
+    report.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    report.insert(QStringLiteral("toolName"), QStringLiteral("FindCircle"));
+    report.insert(QStringLiteral("imageWidth"), image.isNull() ? 0 : image.width());
+    report.insert(QStringLiteral("imageHeight"), image.isNull() ? 0 : image.height());
+    report.insert(QStringLiteral("imageKind"), imageKind);
+    report.insert(QStringLiteral("ok"), result.ok);
+    report.insert(QStringLiteral("message"), result.message);
+    report.insert(QStringLiteral("inputImage"), inputImageToJson(image, imageKind));
+    report.insert(QStringLiteral("runStatus"), runStatusToJson(result.ok, result.message));
+    report.insert(QStringLiteral("searchRegion"), circleSearchRegionToJson(result.searchRegion));
+    QJsonObject overlayGeometry;
+    overlayGeometry.insert(QStringLiteral("baseCenterX"), result.searchRegion.centerX);
+    overlayGeometry.insert(QStringLiteral("baseCenterY"), result.searchRegion.centerY);
+    overlayGeometry.insert(QStringLiteral("baseRadius"), result.searchRegion.radius);
+    overlayGeometry.insert(QStringLiteral("innerRadius"), std::max(0.0, result.searchRegion.radius - result.searchRegion.searchLength * 0.5));
+    overlayGeometry.insert(QStringLiteral("outerRadius"), result.searchRegion.radius + result.searchRegion.searchLength * 0.5);
+    overlayGeometry.insert(QStringLiteral("searchLength"), result.searchRegion.searchLength);
+    overlayGeometry.insert(QStringLiteral("fittedCenterX"), result.fitResult.circle.centerX);
+    overlayGeometry.insert(QStringLiteral("fittedCenterY"), result.fitResult.circle.centerY);
+    overlayGeometry.insert(QStringLiteral("fittedRadius"), result.fitResult.circle.radius);
+    overlayGeometry.insert(QStringLiteral("fittedMinusBaseCenterDx"), result.fitResult.circle.centerX - result.searchRegion.centerX);
+    overlayGeometry.insert(QStringLiteral("fittedMinusBaseCenterDy"), result.fitResult.circle.centerY - result.searchRegion.centerY);
+    overlayGeometry.insert(QStringLiteral("fittedMinusBaseRadius"), result.fitResult.circle.radius - result.searchRegion.radius);
+    report.insert(QStringLiteral("editableCircleOverlay"), overlayGeometry);
+    QJsonObject paramsJson;
+    paramsJson.insert(QStringLiteral("caliper"), caliperParamsToJson(params.caliperParams));
+    paramsJson.insert(QStringLiteral("minEdgeResponse"), params.minEdgeResponse);
+    paramsJson.insert(QStringLiteral("circleExpectedPositionTolerance"), params.circleExpectedPositionTolerance);
+    const QJsonObject fitParams = circleFitParamsToJson(params.fitParams);
+    paramsJson.insert(QStringLiteral("fit"), fitParams);
+    report.insert(QStringLiteral("params"), paramsJson);
+    QJsonObject runParams;
+    QJsonObject expectedCircularArc;
+    expectedCircularArc.insert(QStringLiteral("centerX"), result.searchRegion.centerX);
+    expectedCircularArc.insert(QStringLiteral("centerY"), result.searchRegion.centerY);
+    expectedCircularArc.insert(QStringLiteral("radius"), result.searchRegion.radius);
+    expectedCircularArc.insert(QStringLiteral("startAngleDeg"), result.searchRegion.startAngleDeg);
+    expectedCircularArc.insert(QStringLiteral("spanAngleDeg"), result.searchRegion.spanAngleDeg);
+    runParams.insert(QStringLiteral("expectedCircularArc"), expectedCircularArc);
+    runParams.insert(QStringLiteral("numCalipers"), result.searchRegion.caliperCount);
+    runParams.insert(QStringLiteral("numToIgnore"), 0);
+    runParams.insert(QStringLiteral("caliperSearchLength"), result.searchRegion.searchLength);
+    runParams.insert(QStringLiteral("caliperProjectionLength"), result.searchRegion.caliperWidth);
+    runParams.insert(QStringLiteral("searchDirection"), result.searchRegion.searchDirection == VisionTools::CircleSearchDirection::Inward
+                         ? QStringLiteral("Inward")
+                         : QStringLiteral("Outward"));
+    runParams.insert(QStringLiteral("caliperRunParams"), caliperParamsToJson(params.caliperParams));
+    runParams.insert(QStringLiteral("fitParams"), fitParams);
+    runParams.insert(QStringLiteral("minEdgeResponse"), params.minEdgeResponse);
+    runParams.insert(QStringLiteral("expectedPositionTolerance"), params.circleExpectedPositionTolerance);
+    report.insert(QStringLiteral("runParams"), runParams);
+    report.insert(QStringLiteral("calipers"), caliperResultsToJson(result.calipers, result.caliperResults, result.inlierPoints, result.outlierPoints));
+    QJsonObject diagnostics;
+    diagnostics.insert(QStringLiteral("caliperCount"), result.diagnostics.caliperCount);
+    diagnostics.insert(QStringLiteral("caliperHitCount"), result.diagnostics.caliperHitCount);
+    diagnostics.insert(QStringLiteral("selectedEdgeCount"), result.diagnostics.selectedEdgeCount);
+    diagnostics.insert(QStringLiteral("withinExpectedCount"), result.diagnostics.withinExpectedCount);
+    diagnostics.insert(QStringLiteral("rejectedByExpectedWindowCount"), result.diagnostics.rejectedByExpectedWindowCount);
+    diagnostics.insert(QStringLiteral("fitInputPointsCount"), result.diagnostics.fitInputPointsCount);
+    diagnostics.insert(QStringLiteral("initialFitPointCount"), result.diagnostics.initialFitPointCount);
+    diagnostics.insert(QStringLiteral("inlierCount"), result.diagnostics.inlierCount);
+    diagnostics.insert(QStringLiteral("outlierCount"), result.diagnostics.outlierCount);
+    diagnostics.insert(QStringLiteral("finalFitPointCount"), result.diagnostics.finalFitPointCount);
+    diagnostics.insert(QStringLiteral("ok"), result.diagnostics.ok);
+    report.insert(QStringLiteral("diagnostics"), diagnostics);
+    QJsonObject fit;
+    fit.insert(QStringLiteral("ok"), result.fitResult.ok);
+    fit.insert(QStringLiteral("message"), result.fitResult.message);
+    fit.insert(QStringLiteral("circle"), circleModelToJson(result.fitResult.circle));
+    fit.insert(QStringLiteral("rmsError"), result.fitResult.rmsError);
+    fit.insert(QStringLiteral("maxError"), result.fitResult.maxError);
+    fit.insert(QStringLiteral("score"), result.fitResult.score);
+    fit.insert(QStringLiteral("inputCount"), static_cast<int>(result.inputPoints.size()));
+    fit.insert(QStringLiteral("inlierCount"), static_cast<int>(result.inlierPoints.size()));
+    fit.insert(QStringLiteral("outlierCount"), static_cast<int>(result.outlierPoints.size()));
+    fit.insert(QStringLiteral("pointResiduals"), circleResidualsToJson(result.fitResult.circle, result.inputPoints, result.inlierPoints, result.outlierPoints));
+    report.insert(QStringLiteral("fit"), fit);
+    report.insert(QStringLiteral("candidateEdgePoints"), edgePointsToJson(result.candidateEdgePoints, result.inlierPoints, result.outlierPoints));
+    report.insert(QStringLiteral("selectedEdges"), edgePointsToJson(result.edgePoints, result.inlierPoints, result.outlierPoints));
+    report.insert(QStringLiteral("rejectedEdges"), edgePointsToJson(result.rejectedEdgePoints));
+    report.insert(QStringLiteral("inliers"), edgePointsToJson(result.inlierPoints, result.inlierPoints, result.outlierPoints));
+    report.insert(QStringLiteral("outliers"), edgePointsToJson(result.outlierPoints, result.inlierPoints, result.outlierPoints));
+    QJsonObject fittedCircularArc;
+    fittedCircularArc.insert(QStringLiteral("centerX"), result.fitResult.circle.centerX);
+    fittedCircularArc.insert(QStringLiteral("centerY"), result.fitResult.circle.centerY);
+    fittedCircularArc.insert(QStringLiteral("radius"), result.fitResult.circle.radius);
+    fittedCircularArc.insert(QStringLiteral("startAngleDeg"), result.searchRegion.startAngleDeg);
+    fittedCircularArc.insert(QStringLiteral("spanAngleDeg"), result.searchRegion.spanAngleDeg);
+    QJsonObject results;
+    results.insert(QStringLiteral("expectedCircularArc"), expectedCircularArc);
+    results.insert(QStringLiteral("fittedCircularArc"), fittedCircularArc);
+    results.insert(QStringLiteral("fittedCircle"), circleModelToJson(result.fitResult.circle));
+    results.insert(QStringLiteral("calipers"), report.value(QStringLiteral("calipers")));
+    results.insert(QStringLiteral("candidatePoints"), edgePointsToJson(result.candidateEdgePoints, result.inlierPoints, result.outlierPoints));
+    results.insert(QStringLiteral("usedPoints"), edgePointsToJson(result.inlierPoints, result.inlierPoints, result.outlierPoints));
+    results.insert(QStringLiteral("ignoredPoints"), edgePointsToJson(result.rejectedEdgePoints));
+    results.insert(QStringLiteral("outlierPoints"), edgePointsToJson(result.outlierPoints, result.inlierPoints, result.outlierPoints));
+    results.insert(QStringLiteral("diagnostics"), diagnostics);
+    results.insert(QStringLiteral("rmsError"), result.rmsError);
+    results.insert(QStringLiteral("maxError"), result.maxError);
+    results.insert(QStringLiteral("score"), result.score);
+    results.insert(QStringLiteral("fit"), fit);
+    report.insert(QStringLiteral("results"), results);
+
+    const QString path = defaultToolReportPath(QStringLiteral("latest_find_circle_report.json"));
+    if (reportPath) {
+        *reportPath = path;
+    }
+    QString error;
+    const bool ok = saveJsonObject(path, report, &error);
+    if (!ok && errorMessage) {
+        *errorMessage = error;
+    }
+    return ok;
+}
+
+bool saveFindEllipseReport(const VisionTools::FindEllipseResult& result,
+                           const VisionTools::FindEllipseParams& params,
+                           const QImage& image,
+                           const QString& imageKind,
+                           const QString& robustName,
+                           QString* reportPath,
+                           QString* errorMessage)
+{
+    QJsonObject report;
+    report.insert(QStringLiteral("type"), QStringLiteral("FindEllipseRunReport"));
+    report.insert(QStringLiteral("version"), 1);
+    report.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    report.insert(QStringLiteral("toolName"), QStringLiteral("FindEllipse"));
+    report.insert(QStringLiteral("imageWidth"), image.isNull() ? 0 : image.width());
+    report.insert(QStringLiteral("imageHeight"), image.isNull() ? 0 : image.height());
+    report.insert(QStringLiteral("imageKind"), imageKind);
+    report.insert(QStringLiteral("ok"), result.ok);
+    report.insert(QStringLiteral("message"), result.message);
+    report.insert(QStringLiteral("inputImage"), inputImageToJson(image, imageKind));
+    report.insert(QStringLiteral("runStatus"), runStatusToJson(result.ok, result.message));
+    QJsonObject paramsJson;
+    paramsJson.insert(QStringLiteral("centerX"), params.centerX);
+    paramsJson.insert(QStringLiteral("centerY"), params.centerY);
+    paramsJson.insert(QStringLiteral("radiusA"), params.radiusA);
+    paramsJson.insert(QStringLiteral("radiusB"), params.radiusB);
+    paramsJson.insert(QStringLiteral("angleDeg"), params.angleDeg);
+    paramsJson.insert(QStringLiteral("startAngleDeg"), params.startAngleDeg);
+    paramsJson.insert(QStringLiteral("spanAngleDeg"), params.spanAngleDeg);
+    paramsJson.insert(QStringLiteral("caliperCount"), params.caliperCount);
+    paramsJson.insert(QStringLiteral("searchLength"), params.searchLength);
+    paramsJson.insert(QStringLiteral("projectionWidth"), params.projectionWidth);
+    paramsJson.insert(QStringLiteral("polarity"), edgePolarityName(params.polarity));
+    paramsJson.insert(QStringLiteral("selection"), edgeSelectionName(params.selection));
+    paramsJson.insert(QStringLiteral("minResponse"), params.minResponse);
+    paramsJson.insert(QStringLiteral("maxResidual"), params.maxResidual);
+    paramsJson.insert(QStringLiteral("maxIterations"), params.maxIterations);
+    paramsJson.insert(QStringLiteral("searchDirection"), params.searchDirection == VisionTools::EllipseSearchDirection::FromOutsideToInside
+                          ? QStringLiteral("FromOutsideToInside")
+                          : QStringLiteral("FromInsideToOutside"));
+    paramsJson.insert(QStringLiteral("useExpectedAsInitial"), params.useExpectedAsInitial);
+    paramsJson.insert(QStringLiteral("enableRobustFiltering"), params.enableRobustFiltering);
+    paramsJson.insert(QStringLiteral("enableNonlinearRefine"), params.enableNonlinearRefine);
+    const QJsonObject robust = ellipseRobustOptionsToJson(params.robust, robustName);
+    paramsJson.insert(QStringLiteral("robust"), robust);
+    report.insert(QStringLiteral("params"), paramsJson);
+    QJsonObject expectedEllipticalArc;
+    expectedEllipticalArc.insert(QStringLiteral("centerX"), params.centerX);
+    expectedEllipticalArc.insert(QStringLiteral("centerY"), params.centerY);
+    expectedEllipticalArc.insert(QStringLiteral("radiusA"), params.radiusA);
+    expectedEllipticalArc.insert(QStringLiteral("radiusB"), params.radiusB);
+    expectedEllipticalArc.insert(QStringLiteral("angleDeg"), params.angleDeg);
+    expectedEllipticalArc.insert(QStringLiteral("startAngleDeg"), params.startAngleDeg);
+    expectedEllipticalArc.insert(QStringLiteral("spanAngleDeg"), params.spanAngleDeg);
+    QJsonObject fitParams;
+    fitParams.insert(QStringLiteral("maxResidual"), params.maxResidual);
+    fitParams.insert(QStringLiteral("minInlierCount"), 5);
+    fitParams.insert(QStringLiteral("maxIterations"), params.maxIterations);
+    fitParams.insert(QStringLiteral("initialLambda"), 1.0e-3);
+    fitParams.insert(QStringLiteral("minRadius"), 1.0);
+    fitParams.insert(QStringLiteral("robust"), robust);
+    QJsonObject runParams;
+    runParams.insert(QStringLiteral("expectedEllipticalArc"), expectedEllipticalArc);
+    runParams.insert(QStringLiteral("numCalipers"), params.caliperCount);
+    runParams.insert(QStringLiteral("numToIgnore"), 0);
+    runParams.insert(QStringLiteral("caliperSearchLength"), params.searchLength);
+    runParams.insert(QStringLiteral("caliperProjectionLength"), params.projectionWidth);
+    runParams.insert(QStringLiteral("searchDirection"), params.searchDirection == VisionTools::EllipseSearchDirection::FromOutsideToInside
+                         ? QStringLiteral("FromOutsideToInside")
+                         : QStringLiteral("FromInsideToOutside"));
+    QJsonObject caliperRunParams;
+    caliperRunParams.insert(QStringLiteral("polarity"), edgePolarityName(params.polarity));
+    caliperRunParams.insert(QStringLiteral("selection"), edgeSelectionName(params.selection));
+    caliperRunParams.insert(QStringLiteral("minResponse"), params.minResponse);
+    caliperRunParams.insert(QStringLiteral("enableSubpixel"), true);
+    runParams.insert(QStringLiteral("caliperRunParams"), caliperRunParams);
+    runParams.insert(QStringLiteral("fitParams"), fitParams);
+    runParams.insert(QStringLiteral("minEdgeResponse"), params.minResponse);
+    runParams.insert(QStringLiteral("edgeSelection"), edgeSelectionName(params.selection));
+    runParams.insert(QStringLiteral("useExpectedAsInitial"), params.useExpectedAsInitial);
+    runParams.insert(QStringLiteral("enableRobustFiltering"), params.enableRobustFiltering);
+    runParams.insert(QStringLiteral("enableNonlinearRefine"), params.enableNonlinearRefine);
+    report.insert(QStringLiteral("runParams"), runParams);
+    report.insert(QStringLiteral("expectedEllipse"), ellipseModelToJson(result.expectedEllipse));
+    report.insert(QStringLiteral("fittedEllipse"), ellipseModelToJson(result.fittedEllipse));
+    report.insert(QStringLiteral("calipers"), [&]() {
+        QJsonArray array;
+        for (int i = 0; i < static_cast<int>(result.calipers.size()); ++i) {
+            QJsonObject object;
+            object.insert(QStringLiteral("index"), i);
+            object.insert(QStringLiteral("region"), caliperRegionToJson(result.calipers[static_cast<size_t>(i)]));
+            if (i < static_cast<int>(result.caliperHitPoints.size())) {
+                object.insert(QStringLiteral("selectedEdge"), edgePointToJson(result.caliperHitPoints[static_cast<size_t>(i)]));
+                object.insert(QStringLiteral("selectedInlier"), containsEdgePoint(result.inlierPoints, result.caliperHitPoints[static_cast<size_t>(i)]));
+                object.insert(QStringLiteral("selectedOutlier"), containsEdgePoint(result.outlierPoints, result.caliperHitPoints[static_cast<size_t>(i)]));
+            }
+            array.append(object);
+        }
+        return array;
+    }());
+    QJsonObject diagnostics;
+    diagnostics.insert(QStringLiteral("inputCount"), result.diagnostics.inputCount);
+    diagnostics.insert(QStringLiteral("candidateCount"), result.diagnostics.candidateCount);
+    diagnostics.insert(QStringLiteral("inlierCount"), result.diagnostics.inlierCount);
+    diagnostics.insert(QStringLiteral("outlierCount"), result.diagnostics.outlierCount);
+    diagnostics.insert(QStringLiteral("inlierRatio"), result.diagnostics.inlierRatio);
+    diagnostics.insert(QStringLiteral("rmsError"), result.diagnostics.rmsError);
+    diagnostics.insert(QStringLiteral("maxError"), result.diagnostics.maxError);
+    diagnostics.insert(QStringLiteral("medianError"), result.diagnostics.medianError);
+    diagnostics.insert(QStringLiteral("meanAbsError"), result.diagnostics.meanAbsError);
+    diagnostics.insert(QStringLiteral("centerShiftFromExpected"), result.diagnostics.centerShiftFromExpected);
+    diagnostics.insert(QStringLiteral("radiusAErrorRatio"), result.diagnostics.radiusAErrorRatio);
+    diagnostics.insert(QStringLiteral("radiusBErrorRatio"), result.diagnostics.radiusBErrorRatio);
+    diagnostics.insert(QStringLiteral("angleErrorDeg"), result.diagnostics.angleErrorDeg);
+    diagnostics.insert(QStringLiteral("conditionHint"), result.diagnostics.conditionHint);
+    diagnostics.insert(QStringLiteral("failureReason"), result.diagnostics.failureReason);
+    report.insert(QStringLiteral("diagnostics"), diagnostics);
+    report.insert(QStringLiteral("pointEvaluations"), ellipsePointEvaluationsToJson(result));
+    report.insert(QStringLiteral("inputPoints"), edgePointsToJson(result.inputPoints, result.inlierPoints, result.outlierPoints));
+    report.insert(QStringLiteral("inliers"), edgePointsToJson(result.inlierPoints, result.inlierPoints, result.outlierPoints));
+    report.insert(QStringLiteral("outliers"), edgePointsToJson(result.outlierPoints, result.inlierPoints, result.outlierPoints));
+    report.insert(QStringLiteral("pointResiduals"), doubleVectorToJson(result.pointResiduals));
+    report.insert(QStringLiteral("pointWeights"), doubleVectorToJson(result.pointWeights));
+    QJsonObject results;
+    results.insert(QStringLiteral("expectedEllipticalArc"), expectedEllipticalArc);
+    results.insert(QStringLiteral("expectedEllipse"), ellipseModelToJson(result.expectedEllipse));
+    results.insert(QStringLiteral("fittedEllipse"), ellipseModelToJson(result.fittedEllipse));
+    results.insert(QStringLiteral("calipers"), report.value(QStringLiteral("calipers")));
+    results.insert(QStringLiteral("candidatePoints"), edgePointsToJson(result.caliperHitPoints, result.inlierPoints, result.outlierPoints));
+    results.insert(QStringLiteral("usedPoints"), edgePointsToJson(result.inlierPoints, result.inlierPoints, result.outlierPoints));
+    results.insert(QStringLiteral("ignoredPoints"), edgePointsToJson(result.outlierPoints, result.inlierPoints, result.outlierPoints));
+    results.insert(QStringLiteral("outlierPoints"), edgePointsToJson(result.outlierPoints, result.inlierPoints, result.outlierPoints));
+    results.insert(QStringLiteral("pointResiduals"), doubleVectorToJson(result.pointResiduals));
+    results.insert(QStringLiteral("pointWeights"), doubleVectorToJson(result.pointWeights));
+    results.insert(QStringLiteral("diagnostics"), diagnostics);
+    results.insert(QStringLiteral("rmsError"), result.rmsError);
+    results.insert(QStringLiteral("maxError"), result.maxError);
+    results.insert(QStringLiteral("score"), result.score);
+    report.insert(QStringLiteral("results"), results);
+
+    const QString path = defaultToolReportPath(QStringLiteral("latest_find_ellipse_report.json"));
     if (reportPath) {
         *reportPath = path;
     }
@@ -1874,17 +2583,27 @@ void IntegratedDemoController::runFindLineWithParams(int polarity,
     VisionTools::FindLineTool tool;
     tool.setParams(params);
     const VisionTools::FindLineResult result = tool.run(VisionTools::ImageView(m_image), region);
+    const QString imageKind = m_imageKind == DemoImageKind::CircleSynthetic
+        ? QStringLiteral("CircleSynthetic")
+        : (m_imageKind == DemoImageKind::EllipseSynthetic ? QStringLiteral("EllipseSynthetic") : QStringLiteral("External"));
+    QString reportPath;
+    QString reportError;
+    const bool reportSaved = saveFindLineReport(result, params, m_image, imageKind, &reportPath, &reportError);
     m_findLineDiagnostics = formatFindLineDiagnostics(result);
     m_findLineDiagnostics += QStringLiteral("\npolarity=%1\nsearchDirection=%2")
                                  .arg(edgePolarityName(params.caliperParams.polarity),
                                       findLineSearchDirectionName(searchDirection));
+    m_findLineDiagnostics += reportSaved
+        ? QStringLiteral("\nreport=%1").arg(reportPath)
+        : QStringLiteral("\nreport save failed=%1").arg(reportError);
     qDebug().noquote() << m_findLineDiagnostics;
 
     ToolResultDisplayAdapter::showFindLine(m_display, QStringLiteral("FindLine_1"), region, result);
     setStatus(QStringLiteral("FindLine_1 %1 points=%2 rms=%3")
                   .arg(result.ok ? QStringLiteral("OK") : QStringLiteral("NG"))
                   .arg(static_cast<int>(result.edgePoints.size()))
-                  .arg(result.fitResult.rmsError, 0, 'f', 3));
+                  .arg(result.fitResult.rmsError, 0, 'f', 3)
+              + (reportSaved ? QStringLiteral(" report=%1").arg(reportPath) : QStringLiteral(" report save failed")));
 }
 
 QString IntegratedDemoController::runFindLineStabilityTest(int polarity,
@@ -1990,7 +2709,7 @@ QString IntegratedDemoController::runFindLineStabilityTest(int polarity,
 
 void IntegratedDemoController::runFindCircle()
 {
-    runFindCircleWithParams(0, 5.0, 1, 48, 48.0, 120.0);
+    runFindCircleWithParams(2, 5.0, 1, 48, 48.0, 120.0);
 }
 
 void IntegratedDemoController::runFindCircleWithParams(int polarity,
@@ -2049,7 +2768,16 @@ void IntegratedDemoController::runFindCircleWithParams(int polarity,
     VisionTools::FindCircleTool tool;
     tool.setParams(params);
     const VisionTools::FindCircleResult result = tool.run(VisionTools::ImageView(m_image), region);
+    const QString imageKind = m_imageKind == DemoImageKind::CircleSynthetic
+        ? QStringLiteral("CircleSynthetic")
+        : (m_imageKind == DemoImageKind::EllipseSynthetic ? QStringLiteral("EllipseSynthetic") : QStringLiteral("External"));
+    QString reportPath;
+    QString reportError;
+    const bool reportSaved = saveFindCircleReport(result, params, m_image, imageKind, &reportPath, &reportError);
     m_findCircleDiagnostics = formatFindCircleDiagnostics(result);
+    m_findCircleDiagnostics += reportSaved
+        ? QStringLiteral("\nreport=%1").arg(reportPath)
+        : QStringLiteral("\nreport save failed=%1").arg(reportError);
     qDebug().noquote() << m_findCircleDiagnostics;
 
     m_display->clearToolGraphics(QStringLiteral("FindEllipse_1"));
@@ -2070,6 +2798,7 @@ void IntegratedDemoController::runFindCircleWithParams(int polarity,
                       .arg(result.fitResult.circle.centerY - circleCenterY, 0, 'f', 2)
                       .arg(result.fitResult.circle.radius - circleRadius, 0, 'f', 2);
     }
+    status += reportSaved ? QStringLiteral(" report=%1").arg(reportPath) : QStringLiteral(" report save failed");
     setStatus(status);
 }
 
@@ -2505,10 +3234,21 @@ QString IntegratedDemoController::lastFindCircleDiagnostics() const
 
 void IntegratedDemoController::runFindEllipse()
 {
-    runFindEllipseWithLoss(QStringLiteral("Huber"));
+    runFindEllipseWithParams(0, 5.0, 0, 48, 12.0, 75.0, QStringLiteral("Huber"));
 }
 
 void IntegratedDemoController::runFindEllipseWithLoss(const QString& lossType)
+{
+    runFindEllipseWithParams(0, 5.0, 0, 48, 12.0, 75.0, lossType);
+}
+
+void IntegratedDemoController::runFindEllipseWithParams(int polarity,
+                                                        double minResponse,
+                                                        int searchDirection,
+                                                        int caliperCount,
+                                                        double projectionWidth,
+                                                        double searchLength,
+                                                        const QString& lossType)
 {
     if (!m_display) {
         setStatus(QStringLiteral("Display not ready"));
@@ -2534,15 +3274,17 @@ void IntegratedDemoController::runFindEllipseWithLoss(const QString& lossType)
     params.angleDeg = ellipseAngleDeg - 2.0;
     params.startAngleDeg = 0.0;
     params.spanAngleDeg = 360.0;
-    params.caliperCount = 48;
-    params.searchLength = 75.0;
-    params.projectionWidth = 12.0;
-    params.polarity = VisionTools::EdgePolarity::DarkToLight;
+    params.caliperCount = std::max(5, caliperCount);
+    params.searchLength = std::max(1.0, searchLength);
+    params.projectionWidth = std::max(1.0, projectionWidth);
+    params.polarity = edgePolarityFromIndex(polarity);
     params.selection = VisionTools::EdgeSelection::Strongest;
-    params.minResponse = 5.0;
+    params.minResponse = std::max(0.0, minResponse);
     params.maxResidual = 3.0;
     params.maxIterations = 35;
-    params.searchDirection = VisionTools::EllipseSearchDirection::FromOutsideToInside;
+    params.searchDirection = searchDirection == 1
+        ? VisionTools::EllipseSearchDirection::FromInsideToOutside
+        : VisionTools::EllipseSearchDirection::FromOutsideToInside;
     params.enableRobustFiltering = false;
     params.robust.lossType = robustLoss;
     params.robust.huberDelta = 2.0;
@@ -2553,6 +3295,12 @@ void IntegratedDemoController::runFindEllipseWithLoss(const QString& lossType)
     VisionTools::FindEllipseTool tool;
     tool.setParams(params);
     const VisionTools::FindEllipseResult result = tool.run(VisionTools::ImageView(m_image));
+    const QString imageKind = m_imageKind == DemoImageKind::CircleSynthetic
+        ? QStringLiteral("CircleSynthetic")
+        : (m_imageKind == DemoImageKind::EllipseSynthetic ? QStringLiteral("EllipseSynthetic") : QStringLiteral("External"));
+    QString reportPath;
+    QString reportError;
+    const bool reportSaved = saveFindEllipseReport(result, params, m_image, imageKind, robustName, &reportPath, &reportError);
 
     ToolResultDisplayAdapter::showFindEllipse(m_display, QStringLiteral("FindEllipse_1"), result);
     double minWeight = 1.0;
@@ -2570,7 +3318,8 @@ void IntegratedDemoController::runFindEllipseWithLoss(const QString& lossType)
                   .arg(result.diagnostics.inlierRatio, 0, 'f', 2)
                   .arg(result.diagnostics.inlierCount)
                   .arg(result.diagnostics.outlierCount)
-                  .arg(minWeight, 0, 'g', 3));
+                  .arg(minWeight, 0, 'g', 3)
+              + (reportSaved ? QStringLiteral(" report=%1").arg(reportPath) : QStringLiteral(" report save failed")));
 }
 
 void IntegratedDemoController::clearToolGraphics()
@@ -3274,6 +4023,38 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     stageTimings.insert(QStringLiteral("finalNmsMs"), pyramidResult.profile.finalNmsMs);
     reportProfile.insert(QStringLiteral("stageTimings"), stageTimings);
     pyramidReport.insert(QStringLiteral("profile"), reportProfile);
+
+    QJsonArray level3AcceptedContours;
+    for (const PyramidLevel3AcceptedContourDebug& item : pyramidResult.level3AcceptedContours) {
+        QJsonObject object;
+        object.insert(QStringLiteral("acceptedIndex"), item.acceptedIndex);
+        object.insert(QStringLiteral("contourId"), item.contourId);
+        object.insert(QStringLiteral("rectL3"), item.rectL3.toJson());
+        object.insert(QStringLiteral("searchRoiL3"), cvRectToJson(item.searchRoiL3));
+        object.insert(QStringLiteral("centerRoiL3"), cvRectToJson(item.centerRoiL3));
+        object.insert(QStringLiteral("sizeSimilarToTemplate"), item.sizeSimilarToTemplate);
+        object.insert(QStringLiteral("searchMode"), QString::fromStdString(item.searchMode));
+        object.insert(QStringLiteral("centerAngleDeg"), item.centerAngleDeg);
+        object.insert(QStringLiteral("halfAngleRangeDeg"), item.halfAngleRangeDeg);
+        object.insert(QStringLiteral("minScore"), item.minScore);
+        object.insert(QStringLiteral("evaluatedPoseCount"), item.evaluatedPoseCount);
+        object.insert(QStringLiteral("bestScore"), item.bestScore);
+        object.insert(QStringLiteral("bestCenterL3"), pointToJson(QPointF(item.bestCenterL3.x, item.bestCenterL3.y)));
+        object.insert(QStringLiteral("bestAngleDeg"), item.bestAngleDeg);
+        object.insert(QStringLiteral("fullAngleAtCenterBestScore"), item.fullAngleAtCenterBestScore);
+        object.insert(QStringLiteral("fullAngleAtCenterBestAngleDeg"), item.fullAngleAtCenterBestAngleDeg);
+        object.insert(QStringLiteral("level3PeakCountBeforeLimit"), item.level3PeakCountBeforeLimit);
+        object.insert(QStringLiteral("level3PeakCountAfterLimit"), item.level3PeakCountAfterLimit);
+        object.insert(QStringLiteral("level2PeakCount"), item.level2PeakCount);
+        object.insert(QStringLiteral("level1PeakCount"), item.level1PeakCount);
+        object.insert(QStringLiteral("finalPoseCountBeforeNms"), item.finalPoseCountBeforeNms);
+        object.insert(QStringLiteral("finalPoseCountAfterNms"), item.finalPoseCountAfterNms);
+        object.insert(QStringLiteral("finalNmsSuppressedCount"), item.finalNmsSuppressedCount);
+        object.insert(QStringLiteral("dropStage"), QString::fromStdString(item.dropStage));
+        object.insert(QStringLiteral("dropReason"), QString::fromStdString(item.dropReason));
+        level3AcceptedContours.append(object);
+    }
+    pyramidReport.insert(QStringLiteral("level3AcceptedContours"), level3AcceptedContours);
 
     QJsonArray reportPoses;
     int reportPoseIndex = 0;

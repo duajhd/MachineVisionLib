@@ -122,6 +122,13 @@ public:
     Q_INVOKABLE QString lastFindCircleDiagnostics() const;
     Q_INVOKABLE void runFindEllipse();
     Q_INVOKABLE void runFindEllipseWithLoss(const QString& lossType);
+    Q_INVOKABLE void runFindEllipseWithParams(int polarity,
+                                              double minResponse,
+                                              int searchDirection,
+                                              int caliperCount,
+                                              double projectionWidth,
+                                              double searchLength,
+                                              const QString& lossType);
     Q_INVOKABLE void clearCaliperGraphics();
     Q_INVOKABLE void clearFindLineGraphics();
     Q_INVOKABLE void clearFindCircleGraphics();

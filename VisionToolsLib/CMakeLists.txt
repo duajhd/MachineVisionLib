@@ -28,6 +28,7 @@ find_package(spdlog CONFIG REQUIRED)
 
 add_library(VisionTools SHARED
     include/VisionTools/VisionTools_global.h
+    include/VisionTools/ToolTypes.h
     include/VisionTools/ImageView.h
     include/VisionTools/Backend/OpenCvBackend.h
     include/VisionTools/Backend/CeresBackend.h
@@ -183,6 +184,13 @@ if(VISIONTOOLS_BUILD_TESTS)
         tests/FindCircleStabilityTest.cpp
     )
     target_link_libraries(FindCircleStabilityTest
+        PRIVATE VisionTools
+    )
+
+    add_executable(FindLineSyntheticSelfTest
+        examples/FindLineDemo/main.cpp
+    )
+    target_link_libraries(FindLineSyntheticSelfTest
         PRIVATE VisionTools
     )
 

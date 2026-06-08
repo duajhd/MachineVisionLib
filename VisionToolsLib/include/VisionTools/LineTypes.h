@@ -2,6 +2,7 @@
 
 #include "VisionTools/CaliperTypes.h"
 #include "VisionTools/EdgePoint.h"
+#include "VisionTools/ToolTypes.h"
 #include "VisionTools/VisionTools_global.h"
 
 #include <QString>
@@ -32,6 +33,14 @@ struct VISIONTOOLS_API LineModel
     double y2 = 0.0;
     double nx = 0.0;
     double ny = 0.0;
+};
+
+struct VISIONTOOLS_API LineSegment
+{
+    double x1 = 0.0;
+    double y1 = 0.0;
+    double x2 = 0.0;
+    double y2 = 0.0;
 };
 
 struct VISIONTOOLS_API LineFitParams
@@ -81,6 +90,37 @@ struct VISIONTOOLS_API FindLineResult
     double score = 0.0;
     LineFitResult fitResult;
     QString message;
+};
+
+struct VISIONTOOLS_API FindLineRunParams
+{
+    LineSegment expectedLineSegment;
+    int numCalipers = 15;
+    int numToIgnore = 0;
+    double caliperSearchLength = 120.0;
+    double caliperProjectionLength = 20.0;
+    double searchDirectionAngleDeg = 90.0;
+    CaliperParams caliperRunParams;
+    LineFitParams fitParams;
+    double minEdgeResponse = 0.0;
+};
+
+struct VISIONTOOLS_API FindLineResults
+{
+    FindLineResult rawResult;
+    LineModel fittedLine;
+    LineSearchRegion searchRegion;
+    std::vector<CaliperRegion> calipers;
+    std::vector<CaliperResult> caliperResults;
+    std::vector<EdgePoint> candidatePoints;
+    std::vector<EdgePoint> usedPoints;
+    std::vector<EdgePoint> ignoredPoints;
+    std::vector<EdgePoint> outlierPoints;
+    double rmsError = 0.0;
+    double maxError = 0.0;
+    double score = 0.0;
+
+    bool ok() const { return rawResult.ok; }
 };
 
 } // namespace VisionTools

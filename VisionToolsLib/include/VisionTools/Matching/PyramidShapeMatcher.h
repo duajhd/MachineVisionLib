@@ -79,12 +79,42 @@ struct VISIONTOOLS_API PyramidShapeMatchProfile
     double finalNmsMs = 0.0;
 };
 
+struct VISIONTOOLS_API PyramidLevel3AcceptedContourDebug
+{
+    int acceptedIndex = -1;
+    int contourId = -1;
+    Rectangle2f rectL3;
+    cv::Rect searchRoiL3;
+    cv::Rect centerRoiL3;
+    bool sizeSimilarToTemplate = false;
+    std::string searchMode;
+    double centerAngleDeg = 0.0;
+    double halfAngleRangeDeg = 0.0;
+    double minScore = 0.0;
+    int evaluatedPoseCount = 0;
+    double bestScore = 0.0;
+    cv::Point2f bestCenterL3;
+    double bestAngleDeg = 0.0;
+    double fullAngleAtCenterBestScore = 0.0;
+    double fullAngleAtCenterBestAngleDeg = 0.0;
+    int level3PeakCountBeforeLimit = 0;
+    int level3PeakCountAfterLimit = 0;
+    int level2PeakCount = 0;
+    int level1PeakCount = 0;
+    int finalPoseCountBeforeNms = 0;
+    int finalPoseCountAfterNms = 0;
+    int finalNmsSuppressedCount = 0;
+    std::string dropStage;
+    std::string dropReason;
+};
+
 struct VISIONTOOLS_API PyramidShapeMatchResult
 {
     bool ok = false;
     std::string message;
     std::vector<PyramidShapeMatchPose> poses;
     PyramidShapeMatchProfile profile;
+    std::vector<PyramidLevel3AcceptedContourDebug> level3AcceptedContours;
 };
 
 class VISIONTOOLS_API PyramidShapeMatcher

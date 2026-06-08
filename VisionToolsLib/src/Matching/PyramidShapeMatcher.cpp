@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <unordered_map>
 
 namespace VisionTools::Matching::ShapeMatch {
 namespace {
@@ -18,6 +19,8 @@ namespace {
 constexpr uchar kInvalidBin = 255;
 constexpr double kLevel3StrongEdgeLowScale = 1.5;
 constexpr double kLevel3StrongEdgeHighScale = 1.5;
+constexpr double kLevel3SimilarSideRatioMin = 0.75;
+constexpr double kLevel3SimilarSideRatioMax = 1.35;
 constexpr double kLevel2RefineAngleRangeDeg = 15.0;
 constexpr double kLevel1RefineAngleRangeDeg = 8.0;
 
@@ -62,9 +65,40 @@ struct Peak
     int contourId = -1;
 };
 
+struct SearchRoiTrace
+{
+    int evaluatedPoseCount = 0;
+    double bestScore = 0.0;
+    cv::Point2f bestCenter;
+    double bestAngleDeg = 0.0;
+};
+
 double elapsedMsSince(const QElapsedTimer& timer)
 {
     return timer.nsecsElapsed() / 1000000.0;
+}
+
+bool ratioInRange(double value, double reference, double minRatio, double maxRatio)
+{
+    if (!std::isfinite(value) || !std::isfinite(reference) || reference <= 1.0e-9) {
+        return false;
+    }
+    const double ratio = value / reference;
+    return ratio >= minRatio && ratio <= maxRatio;
+}
+
+bool rectangleSizeSimilar(const Rectangle2f& candidate, const Rectangle2f& reference)
+{
+    return candidate.isValid()
+        && reference.isValid()
+        && ratioInRange(rectangle2LongSide(candidate),
+                        rectangle2LongSide(reference),
+                        kLevel3SimilarSideRatioMin,
+                        kLevel3SimilarSideRatioMax)
+        && ratioInRange(rectangle2ShortSide(candidate),
+                        rectangle2ShortSide(reference),
+                        kLevel3SimilarSideRatioMin,
+                        kLevel3SimilarSideRatioMax);
 }
 
 cv::Mat toGray8(const cv::Mat& input)
@@ -394,13 +428,15 @@ std::vector<Peak> searchRoi(const LevelData& level,
                             double nmsAngleStep,
                             int positionStep,
                             int maxPeaks,
-                            double minScore)
+                            double minScore,
+                            SearchRoiTrace* trace = nullptr)
 {
     std::vector<Peak> peaks;
     if (roi.empty() || templates.empty() || positionStep <= 0) {
         return peaks;
     }
     std::vector<std::vector<Peak>> perTemplate(templates.size());
+    std::vector<SearchRoiTrace> perTemplateTrace(templates.size());
     const auto processTemplateRange = [&](int begin, int end) {
         for (int templateIndex = begin; templateIndex < end; ++templateIndex) {
             const RotatedTemplate& tmpl = templates[static_cast<size_t>(templateIndex)];
@@ -418,9 +454,16 @@ std::vector<Peak> searchRoi(const LevelData& level,
                 continue;
             }
             std::vector<Peak>& localPeaks = perTemplate[static_cast<size_t>(templateIndex)];
+            SearchRoiTrace& localTrace = perTemplateTrace[static_cast<size_t>(templateIndex)];
             for (int y = y0; y <= y1; y += positionStep) {
                 for (int x = x0; x <= x1; x += positionStep) {
                     const double score = evaluateAt(level, tmpl, {static_cast<float>(x), static_cast<float>(y)});
+                    ++localTrace.evaluatedPoseCount;
+                    if (score > localTrace.bestScore) {
+                        localTrace.bestScore = score;
+                        localTrace.bestCenter = {static_cast<float>(x), static_cast<float>(y)};
+                        localTrace.bestAngleDeg = Geometry::normalizeAngleDeg(tmpl.angleDeg);
+                    }
                     if (score >= minScore) {
                         localPeaks.push_back({{static_cast<float>(x), static_cast<float>(y)},
                                               Geometry::normalizeAngleDeg(tmpl.angleDeg),
@@ -441,6 +484,17 @@ std::vector<Peak> searchRoi(const LevelData& level,
     }
     for (std::vector<Peak>& local : perTemplate) {
         peaks.insert(peaks.end(), local.begin(), local.end());
+    }
+    if (trace) {
+        *trace = {};
+        for (const SearchRoiTrace& localTrace : perTemplateTrace) {
+            trace->evaluatedPoseCount += localTrace.evaluatedPoseCount;
+            if (localTrace.bestScore > trace->bestScore) {
+                trace->bestScore = localTrace.bestScore;
+                trace->bestCenter = localTrace.bestCenter;
+                trace->bestAngleDeg = localTrace.bestAngleDeg;
+            }
+        }
     }
     std::sort(peaks.begin(), peaks.end(), [](const Peak& a, const Peak& b) {
         if (std::abs(a.score - b.score) > 1.0e-9) return a.score > b.score;
@@ -564,6 +618,69 @@ std::vector<PyramidShapeMatchPose> finalNms(std::vector<PyramidShapeMatchPose> p
     return out;
 }
 
+std::unordered_map<int, int> peakCountByContour(const std::vector<Peak>& peaks)
+{
+    std::unordered_map<int, int> counts;
+    for (const Peak& peak : peaks) {
+        ++counts[peak.contourId];
+    }
+    return counts;
+}
+
+std::unordered_map<int, int> poseCountByContour(const std::vector<PyramidShapeMatchPose>& poses)
+{
+    std::unordered_map<int, int> counts;
+    for (const PyramidShapeMatchPose& pose : poses) {
+        ++counts[pose.sourceContourId];
+    }
+    return counts;
+}
+
+int countForContour(const std::unordered_map<int, int>& counts, int contourId)
+{
+    const auto it = counts.find(contourId);
+    return it == counts.end() ? 0 : it->second;
+}
+
+void updateDropReason(PyramidLevel3AcceptedContourDebug& item)
+{
+    item.finalNmsSuppressedCount = std::max(0, item.finalPoseCountBeforeNms - item.finalPoseCountAfterNms);
+    item.dropStage.clear();
+    item.dropReason.clear();
+    if (item.level3PeakCountBeforeLimit <= 0) {
+        item.dropStage = "level3_search";
+        if (item.evaluatedPoseCount <= 0) {
+            item.dropReason = item.sizeSimilarToTemplate
+                ? "center-align produced no valid template placement inside the 1x1 center ROI"
+                : "search ROI produced no valid template placement";
+        } else if (item.bestScore < item.minScore) {
+            item.dropReason = "best response score is below minScore";
+        } else {
+            item.dropReason = item.sizeSimilarToTemplate
+                ? "center-align angle windows produced no peak"
+                : "level3 search produced no peak";
+        }
+    } else if (item.level3PeakCountAfterLimit <= 0) {
+        item.dropStage = "level3_global_limit";
+        item.dropReason = "level3 peaks were removed by maxTrackedPeaksPerLevel global top-K";
+    } else if (item.level2PeakCount <= 0) {
+        item.dropStage = "level2_refine";
+        item.dropReason = "level2 local refine produced no surviving peak";
+    } else if (item.level1PeakCount <= 0) {
+        item.dropStage = "level1_refine";
+        item.dropReason = "level1 local refine produced no surviving peak";
+    } else if (item.finalPoseCountBeforeNms <= 0) {
+        item.dropStage = "final_pose_build";
+        item.dropReason = "no final pose was built from the refined peak";
+    } else if (item.finalPoseCountAfterNms <= 0) {
+        item.dropStage = "final_nms";
+        item.dropReason = "final NMS suppressed all poses from this contour";
+    } else {
+        item.dropStage = "kept";
+        item.dropReason = "kept in final output";
+    }
+}
+
 } // namespace
 
 void PyramidShapeMatchOptions::normalize()
@@ -665,6 +782,7 @@ PyramidShapeMatchResult PyramidShapeMatcher::match(const TemplateModel& template
     const Rectangle2f templateRect0 = templateModel.rectangle2.isValid()
         ? templateModel.rectangle2
         : makeRectangle2FromAxisAlignedRect(templateModel.bbox0);
+    const Rectangle2f templateRectL3 = mapRectangle2ByCorners(templateRect0, levels[3].fromLevel0);
     const double templateAreaL3 = rectangle2Area(templateRect0)
         * levels[3].fromLevel0.areaScale();
     const double minAreaL3 = templateAreaL3 * options.minLevel3RectangleAreaRatio;
@@ -702,21 +820,72 @@ PyramidShapeMatchResult PyramidShapeMatcher::match(const TemplateModel& template
         if (result.profile.level3AcceptedRectCount > options.maxLevel3Contours) {
             break;
         }
-        cv::Rect roi = cv::boundingRect(rectangle2Corners(rect));
-        const double templateLongL3 = rectangle2LongSide(templateRect0) * std::max(levels[3].fromLevel0.sx, levels[3].fromLevel0.sy);
-        roi = Geometry::clipRect(Geometry::inflateRect(roi, static_cast<int>(std::ceil(templateLongL3 * 0.5 + 4.0))),
-                                 levels[3].gray.size());
-        std::vector<Peak> contourPeaks = searchRoi(levels[3],
-                                                   templatesL3,
-                                                   roi,
-                                                   contourId,
-                                                   0.0,
-                                                   180.0,
-                                                   false,
-                                                   options.level3AngleStepDeg,
-                                                   options.level3PositionStep,
-                                                   options.maxLevel3PeaksPerContour,
-                                                   options.minScore);
+        const cv::Rect roi = Geometry::clipRect(cv::boundingRect(rectangle2Corners(rect)), levels[3].gray.size());
+        if (roi.empty()) {
+            ++contourId;
+            continue;
+        }
+        std::vector<Peak> contourPeaks;
+        PyramidLevel3AcceptedContourDebug contourDebug;
+        contourDebug.acceptedIndex = static_cast<int>(result.level3AcceptedContours.size());
+        contourDebug.contourId = contourId;
+        contourDebug.rectL3 = rect;
+        contourDebug.searchRoiL3 = roi;
+        contourDebug.sizeSimilarToTemplate = rectangleSizeSimilar(rect, templateRectL3);
+        contourDebug.minScore = options.minScore;
+        contourDebug.centerAngleDeg = rect.angleDeg;
+        contourDebug.halfAngleRangeDeg = 180.0;
+        if (contourDebug.sizeSimilarToTemplate) {
+            const cv::Rect centerRoi = Geometry::clipRect(cv::Rect(cvRound(rect.center.x),
+                                                                   cvRound(rect.center.y),
+                                                                   1,
+                                                                   1),
+                                                          levels[3].gray.size());
+            contourDebug.centerRoiL3 = centerRoi;
+            contourDebug.searchMode = "center_aligned_360";
+            if (!centerRoi.empty()) {
+                SearchRoiTrace trace;
+                contourPeaks = searchRoi(levels[3],
+                                         templatesL3,
+                                         centerRoi,
+                                         contourId,
+                                         0.0,
+                                         180.0,
+                                         false,
+                                         options.level3AngleStepDeg,
+                                         1,
+                                         options.maxLevel3PeaksPerContour,
+                                         options.minScore,
+                                         &trace);
+                contourDebug.evaluatedPoseCount = trace.evaluatedPoseCount;
+                contourDebug.bestScore = trace.bestScore;
+                contourDebug.bestCenterL3 = trace.bestCenter;
+                contourDebug.bestAngleDeg = trace.bestAngleDeg;
+                contourDebug.fullAngleAtCenterBestScore = trace.bestScore;
+                contourDebug.fullAngleAtCenterBestAngleDeg = trace.bestAngleDeg;
+            }
+        } else {
+            contourDebug.searchMode = "roi_360";
+            SearchRoiTrace trace;
+            contourPeaks = searchRoi(levels[3],
+                                     templatesL3,
+                                     roi,
+                                     contourId,
+                                     0.0,
+                                     180.0,
+                                     false,
+                                     options.level3AngleStepDeg,
+                                     options.level3PositionStep,
+                                     options.maxLevel3PeaksPerContour,
+                                     options.minScore,
+                                     &trace);
+            contourDebug.evaluatedPoseCount = trace.evaluatedPoseCount;
+            contourDebug.bestScore = trace.bestScore;
+            contourDebug.bestCenterL3 = trace.bestCenter;
+            contourDebug.bestAngleDeg = trace.bestAngleDeg;
+        }
+        contourDebug.level3PeakCountBeforeLimit = static_cast<int>(contourPeaks.size());
+        result.level3AcceptedContours.push_back(contourDebug);
         peaks.insert(peaks.end(), contourPeaks.begin(), contourPeaks.end());
         ++contourId;
     }
@@ -732,18 +901,36 @@ PyramidShapeMatchResult PyramidShapeMatcher::match(const TemplateModel& template
         peaks.resize(static_cast<size_t>(options.maxTrackedPeaksPerLevel));
     }
     result.profile.level3PeakCountAfterLimit = static_cast<int>(peaks.size());
+    {
+        const std::unordered_map<int, int> counts = peakCountByContour(peaks);
+        for (PyramidLevel3AcceptedContourDebug& item : result.level3AcceptedContours) {
+            item.level3PeakCountAfterLimit = countForContour(counts, item.contourId);
+        }
+    }
 
     stageTimer.restart();
     peaks = refinePeaksToLevel(peaks, levels[3], levels[2], templatesL2, options.level2AngleStepDeg,
                                kLevel2RefineAngleRangeDeg, options.refineRadius, options.maxTrackedPeaksPerLevel, options.minScore);
     result.profile.refineLevel2Ms = elapsedMsSince(stageTimer);
     result.profile.level2PeakCount = static_cast<int>(peaks.size());
+    {
+        const std::unordered_map<int, int> counts = peakCountByContour(peaks);
+        for (PyramidLevel3AcceptedContourDebug& item : result.level3AcceptedContours) {
+            item.level2PeakCount = countForContour(counts, item.contourId);
+        }
+    }
     stageTimer.restart();
     peaks = refinePeaksToLevel(peaks, levels[2], levels[1], templatesL1, options.level1AngleStepDeg,
                                kLevel1RefineAngleRangeDeg, options.refineRadius, options.maxTrackedPeaksPerLevel, options.minScore);
     result.profile.refineLevel1Ms = elapsedMsSince(stageTimer);
     result.profile.level1PeakCount = static_cast<int>(peaks.size());
     result.profile.level0PeakCount = static_cast<int>(peaks.size());
+    {
+        const std::unordered_map<int, int> counts = peakCountByContour(peaks);
+        for (PyramidLevel3AcceptedContourDebug& item : result.level3AcceptedContours) {
+            item.level1PeakCount = countForContour(counts, item.contourId);
+        }
+    }
 
     std::vector<PyramidShapeMatchPose> poses;
     poses.reserve(peaks.size());
@@ -765,11 +952,24 @@ PyramidShapeMatchResult PyramidShapeMatcher::match(const TemplateModel& template
     }
 
     result.profile.finalPoseCountBeforeNms = static_cast<int>(poses.size());
+    {
+        const std::unordered_map<int, int> counts = poseCountByContour(poses);
+        for (PyramidLevel3AcceptedContourDebug& item : result.level3AcceptedContours) {
+            item.finalPoseCountBeforeNms = countForContour(counts, item.contourId);
+        }
+    }
     stageTimer.restart();
     result.poses = finalNms(std::move(poses), templateModel, options, &result.profile.finalNmsSuppressedCount);
     result.profile.finalNmsMs = elapsedMsSince(stageTimer);
     result.profile.finalPoseCount = static_cast<int>(result.poses.size());
     result.profile.uniqueCenterCount = result.profile.finalPoseCount;
+    {
+        const std::unordered_map<int, int> counts = poseCountByContour(result.poses);
+        for (PyramidLevel3AcceptedContourDebug& item : result.level3AcceptedContours) {
+            item.finalPoseCountAfterNms = countForContour(counts, item.contourId);
+            updateDropReason(item);
+        }
+    }
     result.ok = !result.poses.empty();
     result.message = result.ok ? "ok" : "no final poses";
     result.profile.elapsedMs = elapsedMsSince(timer);
