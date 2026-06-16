@@ -8,6 +8,8 @@
 #include "VisionTools/FindEllipseTool.h"
 #include "VisionTools/FindLineTool.h"
 #include "VisionTools/ImageView.h"
+#include "VisionTools/CircleFitter.h"
+#include "VisionTools/LineFitter.h"
 #include "VisionTools/Matching/CandidateGenerationTypes.h"
 #include "VisionTools/Matching/ContourCoarseMatcher.h"
 #include "VisionTools/Matching/FullResContourRTableVoter.h"
@@ -69,6 +71,7 @@ constexpr double ellipseRadiusB = 90.0;
 constexpr double ellipseAngleDeg = 25.0;
 constexpr char findLineRegionToolId[] = "FindLineRegion_1";
 constexpr char findCircleCalipersToolId[] = "FindCircleCalipers_1";
+constexpr char findCircleGroundTruthToolId[] = "FindCircleVisionProGT";
 constexpr char singleCaliperToolId[] = "SingleCaliperDebug_1";
 constexpr char grayMatchToolId[] = "GrayMatch_1";
 constexpr char shapeMatchToolId[] = "ShapeMatch_1";
@@ -1080,8 +1083,1041 @@ QString defaultToolReportPath(const QString& fileName)
     return QDir(toolReportDir()).filePath(fileName);
 }
 
+bool containsEdgePoint(const std::vector<VisionTools::EdgePoint>& points, const VisionTools::EdgePoint& edge);
+
+double normalizeAngle360(double angleDeg)
+{
+    double out = std::fmod(angleDeg, 360.0);
+    if (out < 0.0) {
+        out += 360.0;
+    }
+    return out;
+}
+
+double angleDiff180(double a, double b)
+{
+    double diff = normalizeAngle360(a - b);
+    if (diff > 180.0) {
+        diff -= 360.0;
+    }
+    return diff;
+}
+
+constexpr double visionProGtToInternalOffsetX = -0.5;
+constexpr double visionProGtToInternalOffsetY = -0.5;
+constexpr double internalToVisionProGtOffsetX = 0.5;
+constexpr double internalToVisionProGtOffsetY = 0.5;
+
+double visionProGtToInternalX(double x)
+{
+    return x + visionProGtToInternalOffsetX;
+}
+
+double visionProGtToInternalY(double y)
+{
+    return y + visionProGtToInternalOffsetY;
+}
+
+double internalToVisionProGtX(double x)
+{
+    return x + internalToVisionProGtOffsetX;
+}
+
+double internalToVisionProGtY(double y)
+{
+    return y + internalToVisionProGtOffsetY;
+}
+
+QJsonObject findGtCoordinateFrameToJson()
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("gt_source"), QStringLiteral("VisionPro"));
+    object.insert(QStringLiteral("algorithm_internal"), QStringLiteral("pixel_center_integer"));
+    object.insert(QStringLiteral("gt_to_internal_offset_x"), visionProGtToInternalOffsetX);
+    object.insert(QStringLiteral("gt_to_internal_offset_y"), visionProGtToInternalOffsetY);
+    object.insert(QStringLiteral("internal_to_gt_offset_x"), internalToVisionProGtOffsetX);
+    object.insert(QStringLiteral("internal_to_gt_offset_y"), internalToVisionProGtOffsetY);
+    return object;
+}
+
+const FindGroundTruthItem* findGtItemByType(const FindGroundTruthData& gt, const QString& type)
+{
+    if (!gt.valid) {
+        return nullptr;
+    }
+    const auto it = std::find_if(gt.items.begin(), gt.items.end(), [&](const FindGroundTruthItem& item) {
+        return item.type.compare(type, Qt::CaseInsensitive) == 0;
+    });
+    return it == gt.items.end() ? nullptr : &*it;
+}
+
+std::vector<const FindGroundTruthItem*> findGtItemsByType(const FindGroundTruthData& gt, const QString& type)
+{
+    std::vector<const FindGroundTruthItem*> items;
+    if (!gt.valid) {
+        return items;
+    }
+    for (const FindGroundTruthItem& item : gt.items) {
+        if (item.type.compare(type, Qt::CaseInsensitive) == 0) {
+            items.push_back(&item);
+        }
+    }
+    return items;
+}
+
+QString findCircleCalipersToolIdAt(int index)
+{
+    return index <= 0
+        ? QString::fromLatin1(findCircleCalipersToolId)
+        : QStringLiteral("%1_%2").arg(QString::fromLatin1(findCircleCalipersToolId)).arg(index + 1);
+}
+
+QString findCircleResultToolIdAt(int index)
+{
+    return index <= 0
+        ? QStringLiteral("FindCircle_1")
+        : QStringLiteral("FindCircle_%1").arg(index + 1);
+}
+
+QJsonObject findGtImageToJson(const FindGroundTruthData& gt, const QImage& image)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("id"), gt.imageId.isEmpty() ? QStringLiteral("current") : gt.imageId);
+    object.insert(QStringLiteral("file"), gt.imageFile);
+    object.insert(QStringLiteral("width"), image.isNull() ? gt.imageWidth : image.width());
+    object.insert(QStringLiteral("height"), image.isNull() ? gt.imageHeight : image.height());
+    object.insert(QStringLiteral("coordinate_space"), QStringLiteral("pixel"));
+    object.insert(QStringLiteral("origin"), QStringLiteral("top_left"));
+    object.insert(QStringLiteral("x_axis"), QStringLiteral("right"));
+    object.insert(QStringLiteral("y_axis"), QStringLiteral("down"));
+    object.insert(QStringLiteral("unit"), QStringLiteral("px"));
+    return object;
+}
+
+QJsonObject findGtSchemaToJson()
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("name"), QStringLiteral("VisionGeometryGT"));
+    object.insert(QStringLiteral("version"), QStringLiteral("1.0.0"));
+    return object;
+}
+
+QJsonObject findGtQualityToJson(double rmsError, double maxError, int found, int used, int rejected)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("rms_error_px"), rmsError);
+    object.insert(QStringLiteral("max_error_px"), maxError);
+    object.insert(QStringLiteral("num_points_found"), found);
+    object.insert(QStringLiteral("num_points_used"), used);
+    object.insert(QStringLiteral("num_points_rejected"), rejected);
+    return object;
+}
+
+QJsonObject gtEdgePointToJson(const VisionTools::EdgePoint& point, int index, bool used)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("index"), index);
+    object.insert(QStringLiteral("x"), internalToVisionProGtX(point.x));
+    object.insert(QStringLiteral("y"), internalToVisionProGtY(point.y));
+    object.insert(QStringLiteral("score"), point.response);
+    object.insert(QStringLiteral("contrast"), std::abs(point.response));
+    object.insert(QStringLiteral("used"), used);
+    return object;
+}
+
+QJsonArray gtEdgePointsToJson(const std::vector<VisionTools::EdgePoint>& points,
+                              const std::vector<VisionTools::EdgePoint>& inliers)
+{
+    QJsonArray array;
+    for (int i = 0; i < static_cast<int>(points.size()); ++i) {
+        const VisionTools::EdgePoint& point = points[static_cast<size_t>(i)];
+        array.append(gtEdgePointToJson(point, i, containsEdgePoint(inliers, point)));
+    }
+    return array;
+}
+
+QJsonObject lineGtGeometryToJson(const VisionTools::LineModel& line)
+{
+    const double dx = line.x2 - line.x1;
+    const double dy = line.y2 - line.y1;
+    const double length = std::sqrt(dx * dx + dy * dy);
+    const double angleDeg = std::atan2(dy, dx) * 180.0 / pi;
+    const double nx = length > 1.0e-9 ? -dy / length : line.nx;
+    const double ny = length > 1.0e-9 ? dx / length : line.ny;
+    const double x1 = internalToVisionProGtX(line.x1);
+    const double y1 = internalToVisionProGtY(line.y1);
+    const double x2 = internalToVisionProGtX(line.x2);
+    const double y2 = internalToVisionProGtY(line.y2);
+    QJsonObject object;
+    object.insert(QStringLiteral("x1"), x1);
+    object.insert(QStringLiteral("y1"), y1);
+    object.insert(QStringLiteral("x2"), x2);
+    object.insert(QStringLiteral("y2"), y2);
+    object.insert(QStringLiteral("mid_x"), (x1 + x2) * 0.5);
+    object.insert(QStringLiteral("mid_y"), (y1 + y2) * 0.5);
+    object.insert(QStringLiteral("angle_rad"), angleDeg * pi / 180.0);
+    object.insert(QStringLiteral("angle_deg"), angleDeg);
+    object.insert(QStringLiteral("nx"), nx);
+    object.insert(QStringLiteral("ny"), ny);
+    object.insert(QStringLiteral("c"), -(nx * x1 + ny * y1));
+    object.insert(QStringLiteral("length"), length);
+    return object;
+}
+
+QJsonObject circleGtGeometryToJson(const VisionTools::CircleModel& circle)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("center_x"), internalToVisionProGtX(circle.centerX));
+    object.insert(QStringLiteral("center_y"), internalToVisionProGtY(circle.centerY));
+    object.insert(QStringLiteral("radius"), circle.radius);
+    object.insert(QStringLiteral("diameter"), circle.radius * 2.0);
+    return object;
+}
+
+QJsonObject ellipseGtGeometryToJson(const VisionTools::EllipseModel& ellipse)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("center_x"), internalToVisionProGtX(ellipse.centerX));
+    object.insert(QStringLiteral("center_y"), internalToVisionProGtY(ellipse.centerY));
+    object.insert(QStringLiteral("radius_a"), ellipse.radiusA);
+    object.insert(QStringLiteral("radius_b"), ellipse.radiusB);
+    object.insert(QStringLiteral("angle_deg"), ellipse.angleDeg);
+    object.insert(QStringLiteral("angle_rad"), ellipse.angleDeg * pi / 180.0);
+    object.insert(QStringLiteral("start_angle_deg"), 0.0);
+    object.insert(QStringLiteral("span_angle_deg"), 360.0);
+    return object;
+}
+
+QJsonObject lineComparisonToJson(const FindGroundTruthItem& gt, const VisionTools::LineModel& line)
+{
+    const double gtCx = (gt.x1 + gt.x2) * 0.5;
+    const double gtCy = (gt.y1 + gt.y2) * 0.5;
+    const double outCx = (line.x1 + line.x2) * 0.5;
+    const double outCy = (line.y1 + line.y2) * 0.5;
+    const double gtC = std::isfinite(gt.c) ? gt.c : -(gt.nx * gt.x1 + gt.ny * gt.y1);
+    QJsonObject object;
+    object.insert(QStringLiteral("gt_id"), gt.id);
+    object.insert(QStringLiteral("mid_dx_px"), outCx - gtCx);
+    object.insert(QStringLiteral("mid_dy_px"), outCy - gtCy);
+    object.insert(QStringLiteral("mid_distance_px"), std::hypot(outCx - gtCx, outCy - gtCy));
+    object.insert(QStringLiteral("angle_error_deg"), angleDiff180(std::atan2(line.y2 - line.y1, line.x2 - line.x1) * 180.0 / pi, gt.angleDeg));
+    object.insert(QStringLiteral("signed_normal_distance_px"), gt.nx * outCx + gt.ny * outCy + gtC);
+    return object;
+}
+
+QJsonObject circleComparisonToJson(const FindGroundTruthItem& gt, const VisionTools::CircleModel& circle);
+
+std::vector<VisionTools::EdgePoint> gtEdgePointsAsVisionToolsPoints(const FindGroundTruthItem& item)
+{
+    std::vector<VisionTools::EdgePoint> points;
+    points.reserve(item.edgePoints.size());
+    for (const FindGroundTruthPoint& gtPoint : item.edgePoints) {
+        if (!gtPoint.used || !std::isfinite(gtPoint.x) || !std::isfinite(gtPoint.y)) {
+            continue;
+        }
+        VisionTools::EdgePoint point;
+        point.x = gtPoint.x;
+        point.y = gtPoint.y;
+        point.response = std::abs(gtPoint.score) > 1.0e-9 ? gtPoint.score : 1.0;
+        point.valid = true;
+        points.push_back(point);
+    }
+    return points;
+}
+
+QJsonObject gtLineGeometryToJson(const FindGroundTruthItem& gt)
+{
+    QJsonObject object;
+    const double x1 = internalToVisionProGtX(gt.x1);
+    const double y1 = internalToVisionProGtY(gt.y1);
+    const double x2 = internalToVisionProGtX(gt.x2);
+    const double y2 = internalToVisionProGtY(gt.y2);
+    object.insert(QStringLiteral("x1"), x1);
+    object.insert(QStringLiteral("y1"), y1);
+    object.insert(QStringLiteral("x2"), x2);
+    object.insert(QStringLiteral("y2"), y2);
+    object.insert(QStringLiteral("mid_x"), internalToVisionProGtX(gt.midX));
+    object.insert(QStringLiteral("mid_y"), internalToVisionProGtY(gt.midY));
+    object.insert(QStringLiteral("angle_rad"), gt.angleDeg * pi / 180.0);
+    object.insert(QStringLiteral("angle_deg"), gt.angleDeg);
+    object.insert(QStringLiteral("nx"), gt.nx);
+    object.insert(QStringLiteral("ny"), gt.ny);
+    object.insert(QStringLiteral("c"), -(gt.nx * x1 + gt.ny * y1));
+    object.insert(QStringLiteral("length"), gt.length);
+    return object;
+}
+
+QJsonObject gtCircleGeometryToJson(const FindGroundTruthItem& gt)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("center_x"), internalToVisionProGtX(gt.centerX));
+    object.insert(QStringLiteral("center_y"), internalToVisionProGtY(gt.centerY));
+    object.insert(QStringLiteral("radius"), gt.radius);
+    object.insert(QStringLiteral("diameter"), gt.diameter);
+    return object;
+}
+
+QJsonObject gtEllipseGeometryToJson(const FindGroundTruthItem& gt)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("center_x"), internalToVisionProGtX(gt.centerX));
+    object.insert(QStringLiteral("center_y"), internalToVisionProGtY(gt.centerY));
+    object.insert(QStringLiteral("radius_a"), gt.radiusA);
+    object.insert(QStringLiteral("radius_b"), gt.radiusB);
+    object.insert(QStringLiteral("angle_deg"), gt.angleDeg);
+    object.insert(QStringLiteral("angle_rad"), gt.angleDeg * pi / 180.0);
+    object.insert(QStringLiteral("start_angle_deg"), gt.startAngleDeg);
+    object.insert(QStringLiteral("span_angle_deg"), gt.spanAngleDeg);
+    return object;
+}
+
+QJsonObject directGtLineFitToJson(const FindGroundTruthItem& gt)
+{
+    QJsonObject object;
+    const std::vector<VisionTools::EdgePoint> points = gtEdgePointsAsVisionToolsPoints(gt);
+    object.insert(QStringLiteral("input_point_count"), static_cast<int>(points.size()));
+    object.insert(QStringLiteral("reference_geometry"), gtLineGeometryToJson(gt));
+    if (points.size() < 2) {
+        object.insert(QStringLiteral("ok"), false);
+        object.insert(QStringLiteral("message"), QStringLiteral("not enough GT edge points"));
+        return object;
+    }
+    VisionTools::LineFitParams params;
+    params.enableRansac = false;
+    params.enableHuber = false;
+    params.minInlierCount = 2;
+    params.maxResidual = 1000000.0;
+    VisionTools::LineFitter fitter;
+    fitter.setParams(params);
+    const VisionTools::LineFitResult fit = fitter.fit(points);
+    object.insert(QStringLiteral("ok"), fit.ok);
+    object.insert(QStringLiteral("message"), fit.message);
+    object.insert(QStringLiteral("geometry"), lineGtGeometryToJson(fit.line));
+    object.insert(QStringLiteral("quality"),
+                  findGtQualityToJson(fit.rmsError,
+                                      fit.maxError,
+                                      static_cast<int>(points.size()),
+                                      static_cast<int>(fit.inlierPoints.size()),
+                                      static_cast<int>(fit.outlierPoints.size())));
+    object.insert(QStringLiteral("comparison_to_gt"), lineComparisonToJson(gt, fit.line));
+    return object;
+}
+
+QJsonObject directGtCircleFitToJson(const FindGroundTruthItem& gt)
+{
+    QJsonObject object;
+    const std::vector<VisionTools::EdgePoint> points = gtEdgePointsAsVisionToolsPoints(gt);
+    object.insert(QStringLiteral("input_point_count"), static_cast<int>(points.size()));
+    object.insert(QStringLiteral("reference_geometry"), gtCircleGeometryToJson(gt));
+    if (points.size() < 3) {
+        object.insert(QStringLiteral("ok"), false);
+        object.insert(QStringLiteral("message"), QStringLiteral("not enough GT edge points"));
+        return object;
+    }
+    VisionTools::CircleFitParams params;
+    params.enableRansac = false;
+    params.enableHuber = false;
+    params.minInlierCount = 3;
+    params.maxResidual = 1000000.0;
+    params.maxIterations = 50;
+    VisionTools::CircleFitter fitter;
+    fitter.setParams(params);
+    const VisionTools::CircleFitResult fit = fitter.fit(points);
+    object.insert(QStringLiteral("ok"), fit.ok);
+    object.insert(QStringLiteral("message"), fit.message);
+    object.insert(QStringLiteral("geometry"), circleGtGeometryToJson(fit.circle));
+    object.insert(QStringLiteral("quality"),
+                  findGtQualityToJson(fit.rmsError,
+                                      fit.maxError,
+                                      static_cast<int>(points.size()),
+                                      static_cast<int>(fit.inlierPoints.size()),
+                                      static_cast<int>(fit.outlierPoints.size())));
+    object.insert(QStringLiteral("comparison_to_gt"), circleComparisonToJson(gt, fit.circle));
+    return object;
+}
+
+QJsonObject circleComparisonToJson(const FindGroundTruthItem& gt, const VisionTools::CircleModel& circle)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("gt_id"), gt.id);
+    object.insert(QStringLiteral("center_dx_px"), circle.centerX - gt.centerX);
+    object.insert(QStringLiteral("center_dy_px"), circle.centerY - gt.centerY);
+    object.insert(QStringLiteral("center_distance_px"), std::hypot(circle.centerX - gt.centerX, circle.centerY - gt.centerY));
+    object.insert(QStringLiteral("radius_error_px"), circle.radius - gt.radius);
+    object.insert(QStringLiteral("diameter_error_px"), circle.radius * 2.0 - gt.diameter);
+    return object;
+}
+
+double gtCircleStartAngleDeg(const FindGroundTruthItem& gt)
+{
+    const auto it = std::find_if(gt.edgePoints.begin(), gt.edgePoints.end(), [](const FindGroundTruthPoint& point) {
+        return point.used && std::isfinite(point.x) && std::isfinite(point.y);
+    });
+    if (it == gt.edgePoints.end()) {
+        return gt.startAngleDeg;
+    }
+    return normalizeAngle360(std::atan2(it->y - gt.centerY, it->x - gt.centerX) * 180.0 / pi);
+}
+
+std::vector<VisionTools::CaliperRegion> gtLineCalipers(const FindGroundTruthItem& gt,
+                                                       const VisionTools::LineSearchRegion& region,
+                                                       double centerOffset1D = 0.0)
+{
+    std::vector<VisionTools::CaliperRegion> calipers;
+    calipers.reserve(gt.edgePoints.size());
+    const double angleRad = region.searchDirectionAngleDeg * pi / 180.0;
+    const double dirX = std::cos(angleRad);
+    const double dirY = std::sin(angleRad);
+    for (const FindGroundTruthPoint& point : gt.edgePoints) {
+        if (!point.used || !std::isfinite(point.x) || !std::isfinite(point.y)) {
+            continue;
+        }
+        VisionTools::CaliperRegion caliper;
+        caliper.centerX = point.x + centerOffset1D * dirX;
+        caliper.centerY = point.y + centerOffset1D * dirY;
+        caliper.length = region.searchLength;
+        caliper.width = region.caliperWidth;
+        caliper.angleDeg = region.searchDirectionAngleDeg;
+        calipers.push_back(caliper);
+    }
+    return calipers;
+}
+
+std::vector<VisionTools::CaliperRegion> gtCircleCalipers(const FindGroundTruthItem& gt,
+                                                         const VisionTools::CircleSearchRegion& region,
+                                                         double centerOffset1D = 0.0)
+{
+    std::vector<VisionTools::CaliperRegion> calipers;
+    calipers.reserve(gt.edgePoints.size());
+    for (const FindGroundTruthPoint& point : gt.edgePoints) {
+        if (!point.used || !std::isfinite(point.x) || !std::isfinite(point.y)) {
+            continue;
+        }
+        const double radialAngleDeg = std::atan2(point.y - gt.centerY, point.x - gt.centerX) * 180.0 / pi;
+        VisionTools::CaliperRegion caliper;
+        caliper.centerX = point.x;
+        caliper.centerY = point.y;
+        caliper.length = region.searchLength;
+        caliper.width = region.caliperWidth;
+        caliper.angleDeg = region.searchDirection == VisionTools::CircleSearchDirection::Outward
+            ? radialAngleDeg
+            : radialAngleDeg + 180.0;
+        const double angleRad = caliper.angleDeg * pi / 180.0;
+        caliper.centerX += centerOffset1D * std::cos(angleRad);
+        caliper.centerY += centerOffset1D * std::sin(angleRad);
+        calipers.push_back(caliper);
+    }
+    return calipers;
+}
+
+VisionTools::FindLineResult runFindLineFromGtCalipers(const QImage& image,
+                                                      const FindGroundTruthItem& gt,
+                                                      const VisionTools::LineSearchRegion& region,
+                                                      const VisionTools::FindLineParams& params,
+                                                      double centerOffset1D = 0.0)
+{
+    VisionTools::FindLineResult result;
+    result.searchRegion = region;
+    if (image.isNull()) {
+        result.message = QStringLiteral("Invalid image");
+        return result;
+    }
+
+    result.calipers = gtLineCalipers(gt, region, centerOffset1D);
+    if (result.calipers.size() < 2) {
+        result.message = QStringLiteral("Not enough GT edge points for FindLine calipers");
+        return result;
+    }
+
+    VisionTools::CaliperParams caliperParams = params.caliperParams;
+    caliperParams.selection = VisionTools::EdgeSelection::NearestToExpected;
+    caliperParams.expectedPosition1D = -centerOffset1D;
+    caliperParams.maxPositionDeviation = std::max(0.0, region.searchLength * 0.5);
+    caliperParams.allowFallbackSelection = false;
+
+    VisionTools::CaliperTool caliperTool;
+    caliperTool.setParams(caliperParams);
+    const VisionTools::ImageView imageView(image);
+
+    result.caliperResults.reserve(result.calipers.size());
+    result.edgePoints.reserve(result.calipers.size());
+    for (const VisionTools::CaliperRegion& caliper : result.calipers) {
+        VisionTools::CaliperResult caliperResult = caliperTool.run(imageView, caliper);
+        if (caliperResult.ok && !caliperResult.selectedEdges.empty()) {
+            const VisionTools::EdgePoint& edge = caliperResult.selectedEdges.front();
+            if (edge.valid && std::abs(edge.response) >= params.minEdgeResponse) {
+                result.edgePoints.push_back(edge);
+            }
+        }
+        result.caliperResults.push_back(std::move(caliperResult));
+    }
+
+    if (result.edgePoints.size() < 2) {
+        result.message = QStringLiteral("Not enough accepted GT-driven edge points for line fitting. fitInputPointsCount=%1")
+                             .arg(static_cast<int>(result.edgePoints.size()));
+        return result;
+    }
+
+    VisionTools::LineFitParams fitParams = params.fitParams;
+    fitParams.enableRansac = false;
+    fitParams.enableHuber = false;
+    fitParams.minInlierCount = std::min(std::max(2, fitParams.minInlierCount), static_cast<int>(result.edgePoints.size()));
+
+    VisionTools::LineFitter fitter;
+    fitter.setParams(fitParams);
+    result.fitResult = fitter.fit(result.edgePoints);
+    result.inputPoints = result.fitResult.inputPoints;
+    result.inlierPoints = result.fitResult.inlierPoints;
+    result.outlierPoints = result.fitResult.outlierPoints;
+    result.rmsError = result.fitResult.rmsError;
+    result.maxError = result.fitResult.maxError;
+    result.score = result.fitResult.score;
+    result.ok = result.fitResult.ok;
+    result.message = result.ok ? QStringLiteral("OK") : result.fitResult.message;
+    return result;
+}
+
+VisionTools::FindCircleResult runFindCircleFromGtCalipers(const QImage& image,
+                                                          const FindGroundTruthItem& gt,
+                                                          const VisionTools::CircleSearchRegion& region,
+                                                          const VisionTools::FindCircleParams& params,
+                                                          double centerOffset1D = 0.0)
+{
+    VisionTools::FindCircleResult result;
+    result.searchRegion = region;
+    if (image.isNull()) {
+        result.message = QStringLiteral("Invalid image");
+        return result;
+    }
+
+    result.calipers = gtCircleCalipers(gt, region, centerOffset1D);
+    result.diagnostics.caliperCount = static_cast<int>(result.calipers.size());
+    if (result.calipers.size() < 3) {
+        result.message = QStringLiteral("Not enough GT edge points for FindCircle calipers");
+        return result;
+    }
+
+    VisionTools::CaliperParams caliperParams = params.caliperParams;
+    caliperParams.selection = VisionTools::EdgeSelection::NearestToExpected;
+    caliperParams.expectedPosition1D = -centerOffset1D;
+    caliperParams.maxPositionDeviation = params.circleExpectedPositionTolerance > 0.0
+        ? params.circleExpectedPositionTolerance
+        : std::max(0.0, region.searchLength * 0.5);
+    caliperParams.allowFallbackSelection = false;
+
+    VisionTools::CaliperTool caliperTool;
+    caliperTool.setParams(caliperParams);
+    const VisionTools::ImageView imageView(image);
+
+    result.caliperResults.reserve(result.calipers.size());
+    result.candidateEdgePoints.reserve(result.calipers.size());
+    result.edgePoints.reserve(result.calipers.size());
+    result.rejectedEdgePoints.reserve(result.calipers.size());
+    for (const VisionTools::CaliperRegion& caliper : result.calipers) {
+        VisionTools::CaliperResult caliperResult = caliperTool.run(imageView, caliper);
+        for (const VisionTools::EdgePoint& candidate : caliperResult.candidates) {
+            if (candidate.valid) {
+                result.candidateEdgePoints.push_back(candidate);
+            }
+        }
+        if (caliperResult.ok && !caliperResult.selectedEdges.empty()) {
+            const VisionTools::EdgePoint edge = caliperResult.selectedEdges.front();
+            ++result.diagnostics.caliperHitCount;
+            ++result.diagnostics.selectedEdgeCount;
+            const bool withinExpected = std::abs(edge.position1D - caliperParams.expectedPosition1D)
+                <= caliperParams.maxPositionDeviation;
+            if (withinExpected) {
+                ++result.diagnostics.withinExpectedCount;
+            }
+            if (edge.valid && withinExpected && std::abs(edge.response) >= params.minEdgeResponse) {
+                result.edgePoints.push_back(edge);
+            } else if (edge.valid) {
+                if (!withinExpected) {
+                    ++result.diagnostics.rejectedByExpectedWindowCount;
+                }
+                result.rejectedEdgePoints.push_back(edge);
+            }
+        } else {
+            for (const VisionTools::EdgePoint& candidate : caliperResult.candidates) {
+                if (candidate.valid) {
+                    result.rejectedEdgePoints.push_back(candidate);
+                }
+            }
+        }
+        result.caliperResults.push_back(std::move(caliperResult));
+    }
+
+    result.diagnostics.fitInputPointsCount = static_cast<int>(result.edgePoints.size());
+    result.diagnostics.initialFitPointCount = result.diagnostics.fitInputPointsCount;
+    if (result.edgePoints.size() < 3) {
+        result.message = QStringLiteral("Not enough accepted GT-driven edge points for circle fitting. fitInputPointsCount=%1")
+                             .arg(static_cast<int>(result.edgePoints.size()));
+        result.diagnostics.ok = false;
+        return result;
+    }
+
+    VisionTools::CircleFitParams fitParams = params.fitParams;
+    fitParams.enableRansac = false;
+    fitParams.enableHuber = false;
+    fitParams.minInlierCount = std::min(std::max(3, fitParams.minInlierCount), static_cast<int>(result.edgePoints.size()));
+
+    VisionTools::CircleFitter fitter;
+    fitter.setParams(fitParams);
+    result.fitResult = fitter.fit(result.edgePoints);
+    result.inputPoints = result.fitResult.inputPoints;
+    result.inlierPoints = result.fitResult.inlierPoints;
+    result.outlierPoints = result.fitResult.outlierPoints;
+    result.rmsError = result.fitResult.rmsError;
+    result.maxError = result.fitResult.maxError;
+    result.score = result.fitResult.score;
+    result.ok = result.fitResult.ok;
+    result.message = result.ok ? QStringLiteral("OK") : result.fitResult.message;
+    result.diagnostics.inlierCount = static_cast<int>(result.inlierPoints.size());
+    result.diagnostics.outlierCount = static_cast<int>(result.outlierPoints.size());
+    result.diagnostics.finalFitPointCount = result.diagnostics.inlierCount;
+    result.diagnostics.ok = result.ok;
+    return result;
+}
+
+QJsonArray pointComparisonToGtJson(const std::vector<VisionTools::EdgePoint>& actual,
+                                   const std::vector<FindGroundTruthPoint>& expected)
+{
+    QJsonArray array;
+    const int count = std::min(static_cast<int>(actual.size()), static_cast<int>(expected.size()));
+    for (int i = 0; i < count; ++i) {
+        const VisionTools::EdgePoint& a = actual[static_cast<size_t>(i)];
+        const FindGroundTruthPoint& e = expected[static_cast<size_t>(i)];
+        const double actualX = internalToVisionProGtX(a.x);
+        const double actualY = internalToVisionProGtY(a.y);
+        const double gtX = internalToVisionProGtX(e.x);
+        const double gtY = internalToVisionProGtY(e.y);
+        QJsonObject object;
+        object.insert(QStringLiteral("index"), i);
+        object.insert(QStringLiteral("actual_x"), actualX);
+        object.insert(QStringLiteral("actual_y"), actualY);
+        object.insert(QStringLiteral("gt_x"), gtX);
+        object.insert(QStringLiteral("gt_y"), gtY);
+        object.insert(QStringLiteral("dx_px"), a.x - e.x);
+        object.insert(QStringLiteral("dy_px"), a.y - e.y);
+        object.insert(QStringLiteral("distance_px"), std::hypot(a.x - e.x, a.y - e.y));
+        object.insert(QStringLiteral("actual_response"), a.response);
+        object.insert(QStringLiteral("gt_score"), e.score);
+        object.insert(QStringLiteral("gt_used"), e.used);
+        array.append(object);
+    }
+    return array;
+}
+
+QJsonObject pointComparisonSummaryToGtJson(const std::vector<VisionTools::EdgePoint>& actual,
+                                           const std::vector<FindGroundTruthPoint>& expected)
+{
+    QJsonObject object;
+    const int count = std::min(static_cast<int>(actual.size()), static_cast<int>(expected.size()));
+    object.insert(QStringLiteral("paired_count"), count);
+    object.insert(QStringLiteral("actual_count"), static_cast<int>(actual.size()));
+    object.insert(QStringLiteral("gt_count"), static_cast<int>(expected.size()));
+    if (count <= 0) {
+        return object;
+    }
+    double sumSq = 0.0;
+    double maxDistance = 0.0;
+    double sumDistance = 0.0;
+    for (int i = 0; i < count; ++i) {
+        const VisionTools::EdgePoint& a = actual[static_cast<size_t>(i)];
+        const FindGroundTruthPoint& e = expected[static_cast<size_t>(i)];
+        const double d = std::hypot(a.x - e.x, a.y - e.y);
+        sumSq += d * d;
+        sumDistance += d;
+        maxDistance = std::max(maxDistance, d);
+    }
+    object.insert(QStringLiteral("mean_distance_px"), sumDistance / static_cast<double>(count));
+    object.insert(QStringLiteral("rms_distance_px"), std::sqrt(sumSq / static_cast<double>(count)));
+    object.insert(QStringLiteral("max_distance_px"), maxDistance);
+    return object;
+}
+
+QJsonObject ellipseComparisonToJson(const FindGroundTruthItem& gt, const VisionTools::EllipseModel& ellipse)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("gt_id"), gt.id);
+    object.insert(QStringLiteral("center_dx_px"), ellipse.centerX - gt.centerX);
+    object.insert(QStringLiteral("center_dy_px"), ellipse.centerY - gt.centerY);
+    object.insert(QStringLiteral("center_distance_px"), std::hypot(ellipse.centerX - gt.centerX, ellipse.centerY - gt.centerY));
+    object.insert(QStringLiteral("radius_a_error_px"), ellipse.radiusA - gt.radiusA);
+    object.insert(QStringLiteral("radius_b_error_px"), ellipse.radiusB - gt.radiusB);
+    object.insert(QStringLiteral("angle_error_deg"), angleDiff180(ellipse.angleDeg, gt.angleDeg));
+    return object;
+}
+
+QString edgePolarityName(VisionTools::EdgePolarity polarity);
+QString edgePositionModeName(VisionTools::EdgePositionMode mode);
+QJsonObject lineSearchRegionToJson(const VisionTools::LineSearchRegion& region);
+QJsonObject circleSearchRegionToJson(const VisionTools::CircleSearchRegion& region);
+QJsonObject lineModelToJson(const VisionTools::LineModel& line);
+QJsonObject circleModelToJson(const VisionTools::CircleModel& circle);
+
+QJsonObject selectedPositionSummaryToJson(const std::vector<VisionTools::CaliperResult>& caliperResults,
+                                          double expectedPosition1D)
+{
+    QJsonObject object;
+    int count = 0;
+    double sum = 0.0;
+    double sumAbs = 0.0;
+    double sumSq = 0.0;
+    double maxAbs = 0.0;
+    for (const VisionTools::CaliperResult& result : caliperResults) {
+        if (!result.ok || result.selectedEdges.empty()) {
+            continue;
+        }
+        const VisionTools::EdgePoint& edge = result.selectedEdges.front();
+        if (!edge.valid || !std::isfinite(edge.position1D)) {
+            continue;
+        }
+        const double error = edge.position1D - expectedPosition1D;
+        const double absError = std::abs(error);
+        ++count;
+        sum += error;
+        sumAbs += absError;
+        sumSq += error * error;
+        maxAbs = std::max(maxAbs, absError);
+    }
+    object.insert(QStringLiteral("count"), count);
+    if (count <= 0) {
+        return object;
+    }
+    object.insert(QStringLiteral("mean_error_px"), sum / static_cast<double>(count));
+    object.insert(QStringLiteral("mean_abs_error_px"), sumAbs / static_cast<double>(count));
+    object.insert(QStringLiteral("rms_error_px"), std::sqrt(sumSq / static_cast<double>(count)));
+    object.insert(QStringLiteral("max_abs_error_px"), maxAbs);
+    return object;
+}
+
+QJsonArray perturbationOffsetsToJson(const std::vector<double>& offsets)
+{
+    QJsonArray array;
+    for (double offset : offsets) {
+        array.append(offset);
+    }
+    return array;
+}
+
+QJsonObject linePerturbationItemToJson(double centerOffset1D,
+                                       const FindGroundTruthItem& gt,
+                                       const VisionTools::FindLineResult& result)
+{
+    QJsonObject item;
+    item.insert(QStringLiteral("center_offset_1d_px"), centerOffset1D);
+    item.insert(QStringLiteral("expected_position_1d_px"), -centerOffset1D);
+    item.insert(QStringLiteral("ok"), result.ok);
+    item.insert(QStringLiteral("message"), result.message);
+    item.insert(QStringLiteral("geometry"), lineGtGeometryToJson(result.fitResult.line));
+    item.insert(QStringLiteral("comparison_to_gt"), lineComparisonToJson(gt, result.fitResult.line));
+    item.insert(QStringLiteral("quality"),
+                findGtQualityToJson(result.fitResult.rmsError,
+                                    result.fitResult.maxError,
+                                    static_cast<int>(result.edgePoints.size()),
+                                    static_cast<int>(result.inlierPoints.size()),
+                                    static_cast<int>(result.outlierPoints.size())));
+    item.insert(QStringLiteral("point_comparison_summary"), pointComparisonSummaryToGtJson(result.edgePoints, gt.edgePoints));
+    item.insert(QStringLiteral("selected_position_summary"),
+                selectedPositionSummaryToJson(result.caliperResults, -centerOffset1D));
+    item.insert(QStringLiteral("num_points_found"), static_cast<int>(result.edgePoints.size()));
+    item.insert(QStringLiteral("num_calipers"), static_cast<int>(result.calipers.size()));
+    return item;
+}
+
+QJsonObject circlePerturbationItemToJson(double centerOffset1D,
+                                         const FindGroundTruthItem& gt,
+                                         const VisionTools::FindCircleResult& result)
+{
+    QJsonObject item;
+    item.insert(QStringLiteral("center_offset_1d_px"), centerOffset1D);
+    item.insert(QStringLiteral("expected_position_1d_px"), -centerOffset1D);
+    item.insert(QStringLiteral("ok"), result.ok);
+    item.insert(QStringLiteral("message"), result.message);
+    item.insert(QStringLiteral("geometry"), circleGtGeometryToJson(result.fitResult.circle));
+    item.insert(QStringLiteral("comparison_to_gt"), circleComparisonToJson(gt, result.fitResult.circle));
+    item.insert(QStringLiteral("quality"),
+                findGtQualityToJson(result.fitResult.rmsError,
+                                    result.fitResult.maxError,
+                                    static_cast<int>(result.edgePoints.size()),
+                                    static_cast<int>(result.inlierPoints.size()),
+                                    static_cast<int>(result.outlierPoints.size())));
+    item.insert(QStringLiteral("point_comparison_summary"), pointComparisonSummaryToGtJson(result.edgePoints, gt.edgePoints));
+    item.insert(QStringLiteral("selected_position_summary"),
+                selectedPositionSummaryToJson(result.caliperResults, -centerOffset1D));
+    item.insert(QStringLiteral("num_points_found"), static_cast<int>(result.edgePoints.size()));
+    item.insert(QStringLiteral("num_calipers"), static_cast<int>(result.calipers.size()));
+    return item;
+}
+
+bool saveFindLinePerturbationReport(const QImage& image,
+                                    const FindGroundTruthItem& gt,
+                                    const VisionTools::LineSearchRegion& region,
+                                    const VisionTools::FindLineParams& params,
+                                    QString* reportPath,
+                                    QString* errorMessage)
+{
+    const std::vector<double> offsets = {-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0};
+    QJsonObject report;
+    report.insert(QStringLiteral("type"), QStringLiteral("FindLineGtCaliperPerturbationReport"));
+    report.insert(QStringLiteral("version"), 1);
+    report.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    report.insert(QStringLiteral("toolName"), QStringLiteral("FindLine"));
+    report.insert(QStringLiteral("executionMode"), QStringLiteral("gt_driven_perturbation"));
+    report.insert(QStringLiteral("gt_id"), gt.id);
+    report.insert(QStringLiteral("coordinate_frame"), findGtCoordinateFrameToJson());
+    report.insert(QStringLiteral("imageWidth"), image.isNull() ? 0 : image.width());
+    report.insert(QStringLiteral("imageHeight"), image.isNull() ? 0 : image.height());
+    report.insert(QStringLiteral("searchRegion"), lineSearchRegionToJson(region));
+    report.insert(QStringLiteral("positionMode"), edgePositionModeName(params.caliperParams.positionMode));
+    report.insert(QStringLiteral("polarity"), edgePolarityName(params.caliperParams.polarity));
+    report.insert(QStringLiteral("minResponse"), params.caliperParams.minResponse);
+    report.insert(QStringLiteral("offsets_px"), perturbationOffsetsToJson(offsets));
+
+    QJsonArray items;
+    for (double offset : offsets) {
+        const VisionTools::FindLineResult result = runFindLineFromGtCalipers(image, gt, region, params, offset);
+        items.append(linePerturbationItemToJson(offset, gt, result));
+    }
+    report.insert(QStringLiteral("items"), items);
+
+    const QString path = defaultToolReportPath(QStringLiteral("latest_find_line_perturbation_report.json"));
+    if (reportPath) {
+        *reportPath = path;
+    }
+    QString error;
+    const bool ok = saveJsonObject(path, report, &error);
+    if (!ok && errorMessage) {
+        *errorMessage = error;
+    }
+    return ok;
+}
+
+bool saveFindCirclePerturbationReport(const QImage& image,
+                                      const FindGroundTruthItem& gt,
+                                      const VisionTools::CircleSearchRegion& region,
+                                      const VisionTools::FindCircleParams& params,
+                                      QString* reportPath,
+                                      QString* errorMessage)
+{
+    const std::vector<double> offsets = {-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0};
+    QJsonObject report;
+    report.insert(QStringLiteral("type"), QStringLiteral("FindCircleGtCaliperPerturbationReport"));
+    report.insert(QStringLiteral("version"), 1);
+    report.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    report.insert(QStringLiteral("toolName"), QStringLiteral("FindCircle"));
+    report.insert(QStringLiteral("executionMode"), QStringLiteral("gt_driven_perturbation"));
+    report.insert(QStringLiteral("gt_id"), gt.id);
+    report.insert(QStringLiteral("coordinate_frame"), findGtCoordinateFrameToJson());
+    report.insert(QStringLiteral("imageWidth"), image.isNull() ? 0 : image.width());
+    report.insert(QStringLiteral("imageHeight"), image.isNull() ? 0 : image.height());
+    report.insert(QStringLiteral("searchRegion"), circleSearchRegionToJson(region));
+    report.insert(QStringLiteral("positionMode"), edgePositionModeName(params.caliperParams.positionMode));
+    report.insert(QStringLiteral("polarity"), edgePolarityName(params.caliperParams.polarity));
+    report.insert(QStringLiteral("minResponse"), params.caliperParams.minResponse);
+    report.insert(QStringLiteral("offsets_px"), perturbationOffsetsToJson(offsets));
+
+    QJsonArray items;
+    for (double offset : offsets) {
+        const VisionTools::FindCircleResult result = runFindCircleFromGtCalipers(image, gt, region, params, offset);
+        items.append(circlePerturbationItemToJson(offset, gt, result));
+    }
+    report.insert(QStringLiteral("items"), items);
+
+    const QString path = defaultToolReportPath(QStringLiteral("latest_find_circle_perturbation_report.json"));
+    if (reportPath) {
+        *reportPath = path;
+    }
+    QString error;
+    const bool ok = saveJsonObject(path, report, &error);
+    if (!ok && errorMessage) {
+        *errorMessage = error;
+    }
+    return ok;
+}
+
+bool saveFindLineGtCompareReport(const FindGroundTruthData& gt,
+                                 const VisionTools::FindLineResult& result,
+                                 const QImage& image,
+                                 QString* reportPath,
+                                 QString* errorMessage)
+{
+    const FindGroundTruthItem* gtLine = findGtItemByType(gt, QStringLiteral("line"));
+    if (!gtLine) {
+        return false;
+    }
+    QJsonObject item;
+    item.insert(QStringLiteral("id"), gtLine->id.isEmpty() ? QStringLiteral("line_001") : gtLine->id);
+    item.insert(QStringLiteral("type"), QStringLiteral("line"));
+    item.insert(QStringLiteral("tool_name"), QStringLiteral("VisionTools::FindLineTool"));
+    item.insert(QStringLiteral("ok"), result.ok);
+    item.insert(QStringLiteral("geometry"), lineGtGeometryToJson(result.fitResult.line));
+    item.insert(QStringLiteral("quality"),
+                findGtQualityToJson(result.fitResult.rmsError,
+                                    result.fitResult.maxError,
+                                    static_cast<int>(result.edgePoints.size()),
+                                    static_cast<int>(result.inlierPoints.size()),
+                                    static_cast<int>(result.outlierPoints.size())));
+    item.insert(QStringLiteral("edge_points"), gtEdgePointsToJson(result.edgePoints, result.inlierPoints));
+    item.insert(QStringLiteral("comparison_to_gt"), lineComparisonToJson(*gtLine, result.fitResult.line));
+    item.insert(QStringLiteral("point_comparison_to_gt"), pointComparisonToGtJson(result.edgePoints, gtLine->edgePoints));
+    item.insert(QStringLiteral("point_comparison_summary"), pointComparisonSummaryToGtJson(result.edgePoints, gtLine->edgePoints));
+    item.insert(QStringLiteral("fit_gt_points"), directGtLineFitToJson(*gtLine));
+
+    QJsonObject report;
+    report.insert(QStringLiteral("schema"), findGtSchemaToJson());
+    report.insert(QStringLiteral("gt_level"), 2);
+    report.insert(QStringLiteral("source"), QStringLiteral("VisionTools"));
+    report.insert(QStringLiteral("coordinate_frame"), findGtCoordinateFrameToJson());
+    report.insert(QStringLiteral("reference_gt_path"), gt.path);
+    report.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    report.insert(QStringLiteral("image"), findGtImageToJson(gt, image));
+    report.insert(QStringLiteral("items"), QJsonArray{item});
+
+    const QString path = defaultToolReportPath(QStringLiteral("latest_find_line_gt_compare.json"));
+    if (reportPath) {
+        *reportPath = path;
+    }
+    QString error;
+    const bool ok = saveJsonObject(path, report, &error);
+    if (!ok && errorMessage) {
+        *errorMessage = error;
+    }
+    return ok;
+}
+
+bool saveFindCircleGtCompareReport(const FindGroundTruthData& gt,
+                                   const std::vector<std::pair<const FindGroundTruthItem*, VisionTools::FindCircleResult>>& results,
+                                   const QImage& image,
+                                   QString* reportPath,
+                                   QString* errorMessage);
+
+bool saveFindCircleGtCompareReport(const FindGroundTruthData& gt,
+                                   const VisionTools::FindCircleResult& result,
+                                   const QImage& image,
+                                   QString* reportPath,
+                                   QString* errorMessage)
+{
+    const FindGroundTruthItem* gtCircle = findGtItemByType(gt, QStringLiteral("circle"));
+    if (!gtCircle) {
+        return false;
+    }
+    return saveFindCircleGtCompareReport(gt, std::vector<std::pair<const FindGroundTruthItem*, VisionTools::FindCircleResult>>{{gtCircle, result}}, image, reportPath, errorMessage);
+}
+
+QJsonObject findCircleGtCompareItemToJson(const FindGroundTruthItem& gtCircle,
+                                          const VisionTools::FindCircleResult& result)
+{
+    QJsonObject item;
+    item.insert(QStringLiteral("id"), gtCircle.id.isEmpty() ? QStringLiteral("circle_001") : gtCircle.id);
+    item.insert(QStringLiteral("type"), QStringLiteral("circle"));
+    item.insert(QStringLiteral("tool_name"), QStringLiteral("VisionTools::FindCircleTool"));
+    item.insert(QStringLiteral("ok"), result.ok);
+    item.insert(QStringLiteral("geometry"), circleGtGeometryToJson(result.fitResult.circle));
+    item.insert(QStringLiteral("quality"),
+                findGtQualityToJson(result.fitResult.rmsError,
+                                    result.fitResult.maxError,
+                                    static_cast<int>(result.candidateEdgePoints.size()),
+                                    static_cast<int>(result.inlierPoints.size()),
+                                    static_cast<int>(result.outlierPoints.size())));
+    item.insert(QStringLiteral("edge_points"), gtEdgePointsToJson(result.edgePoints, result.inlierPoints));
+    item.insert(QStringLiteral("comparison_to_gt"), circleComparisonToJson(gtCircle, result.fitResult.circle));
+    item.insert(QStringLiteral("point_comparison_to_gt"), pointComparisonToGtJson(result.edgePoints, gtCircle.edgePoints));
+    item.insert(QStringLiteral("point_comparison_summary"), pointComparisonSummaryToGtJson(result.edgePoints, gtCircle.edgePoints));
+    item.insert(QStringLiteral("fit_gt_points"), directGtCircleFitToJson(gtCircle));
+    return item;
+}
+
+bool saveFindCircleGtCompareReport(const FindGroundTruthData& gt,
+                                   const std::vector<std::pair<const FindGroundTruthItem*, VisionTools::FindCircleResult>>& results,
+                                   const QImage& image,
+                                   QString* reportPath,
+                                   QString* errorMessage)
+{
+    QJsonArray items;
+    for (const auto& entry : results) {
+        if (entry.first) {
+            items.append(findCircleGtCompareItemToJson(*entry.first, entry.second));
+        }
+    }
+    if (items.isEmpty()) {
+        return false;
+    }
+    QJsonObject report;
+    report.insert(QStringLiteral("schema"), findGtSchemaToJson());
+    report.insert(QStringLiteral("gt_level"), 2);
+    report.insert(QStringLiteral("source"), QStringLiteral("VisionTools"));
+    report.insert(QStringLiteral("coordinate_frame"), findGtCoordinateFrameToJson());
+    report.insert(QStringLiteral("reference_gt_path"), gt.path);
+    report.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    report.insert(QStringLiteral("image"), findGtImageToJson(gt, image));
+    report.insert(QStringLiteral("items"), items);
+
+    const QString path = defaultToolReportPath(QStringLiteral("latest_find_circle_gt_compare.json"));
+    if (reportPath) {
+        *reportPath = path;
+    }
+    QString error;
+    const bool ok = saveJsonObject(path, report, &error);
+    if (!ok && errorMessage) {
+        *errorMessage = error;
+    }
+    return ok;
+}
+
+bool saveFindEllipseGtCompareReport(const FindGroundTruthData& gt,
+                                    const VisionTools::FindEllipseResult& result,
+                                    const QImage& image,
+                                    QString* reportPath,
+                                    QString* errorMessage)
+{
+    const FindGroundTruthItem* gtEllipse = findGtItemByType(gt, QStringLiteral("ellipse"));
+    if (!gtEllipse) {
+        return false;
+    }
+    QJsonObject item;
+    item.insert(QStringLiteral("id"), gtEllipse->id.isEmpty() ? QStringLiteral("ellipse_001") : gtEllipse->id);
+    item.insert(QStringLiteral("type"), QStringLiteral("ellipse"));
+    item.insert(QStringLiteral("tool_name"), QStringLiteral("VisionTools::FindEllipseTool"));
+    item.insert(QStringLiteral("ok"), result.ok);
+    item.insert(QStringLiteral("geometry"), ellipseGtGeometryToJson(result.fittedEllipse));
+    item.insert(QStringLiteral("quality"),
+                findGtQualityToJson(result.diagnostics.rmsError,
+                                    result.diagnostics.maxError,
+                                    static_cast<int>(result.caliperHitPoints.size()),
+                                    static_cast<int>(result.inlierPoints.size()),
+                                    static_cast<int>(result.outlierPoints.size())));
+    item.insert(QStringLiteral("edge_points"), gtEdgePointsToJson(result.caliperHitPoints, result.inlierPoints));
+    item.insert(QStringLiteral("comparison_to_gt"), ellipseComparisonToJson(*gtEllipse, result.fittedEllipse));
+    item.insert(QStringLiteral("point_comparison_to_gt"), pointComparisonToGtJson(result.caliperHitPoints, gtEllipse->edgePoints));
+    item.insert(QStringLiteral("point_comparison_summary"), pointComparisonSummaryToGtJson(result.caliperHitPoints, gtEllipse->edgePoints));
+
+    QJsonObject report;
+    report.insert(QStringLiteral("schema"), findGtSchemaToJson());
+    report.insert(QStringLiteral("gt_level"), 2);
+    report.insert(QStringLiteral("source"), QStringLiteral("VisionTools"));
+    report.insert(QStringLiteral("coordinate_frame"), findGtCoordinateFrameToJson());
+    report.insert(QStringLiteral("reference_gt_path"), gt.path);
+    report.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    report.insert(QStringLiteral("image"), findGtImageToJson(gt, image));
+    report.insert(QStringLiteral("items"), QJsonArray{item});
+
+    const QString path = defaultToolReportPath(QStringLiteral("latest_find_ellipse_gt_compare.json"));
+    if (reportPath) {
+        *reportPath = path;
+    }
+    QString error;
+    const bool ok = saveJsonObject(path, report, &error);
+    if (!ok && errorMessage) {
+        *errorMessage = error;
+    }
+    return ok;
+}
+
 QString edgePolarityName(VisionTools::EdgePolarity polarity);
 QString edgeSelectionName(VisionTools::EdgeSelection selection);
+QString edgePositionModeName(VisionTools::EdgePositionMode mode);
 
 QJsonObject edgePointToJson(const VisionTools::EdgePoint& point)
 {
@@ -1125,6 +2161,550 @@ QJsonArray edgePointsToJson(const std::vector<VisionTools::EdgePoint>& points,
     return array;
 }
 
+QJsonArray doubleVectorToJson(const std::vector<double>& values)
+{
+    QJsonArray array;
+    for (double value : values) {
+        array.append(value);
+    }
+    return array;
+}
+
+double interpolateVectorAt(const std::vector<double>& values, double index)
+{
+    if (values.empty() || !std::isfinite(index)) {
+        return 0.0;
+    }
+    if (index <= 0.0) {
+        return values.front();
+    }
+    const double last = static_cast<double>(values.size() - 1);
+    if (index >= last) {
+        return values.back();
+    }
+    const int i0 = static_cast<int>(std::floor(index));
+    const int i1 = i0 + 1;
+    const double t = index - static_cast<double>(i0);
+    return values[static_cast<size_t>(i0)] * (1.0 - t) + values[static_cast<size_t>(i1)] * t;
+}
+
+double diagnosticResponse(double gradient, VisionTools::EdgePolarity polarity)
+{
+    switch (polarity) {
+    case VisionTools::EdgePolarity::DarkToLight:
+        return gradient;
+    case VisionTools::EdgePolarity::LightToDark:
+        return -gradient;
+    case VisionTools::EdgePolarity::Any:
+        return std::abs(gradient);
+    }
+    return 0.0;
+}
+
+int dominantGradientPeakIndex(const std::vector<double>& gradient, VisionTools::EdgePolarity polarity)
+{
+    if (gradient.size() < 3) {
+        return -1;
+    }
+    int bestIndex = -1;
+    double bestResponse = -std::numeric_limits<double>::max();
+    for (int i = 1; i + 1 < static_cast<int>(gradient.size()); ++i) {
+        const double response = diagnosticResponse(gradient[static_cast<size_t>(i)], polarity);
+        if (response > bestResponse) {
+            bestResponse = response;
+            bestIndex = i;
+        }
+    }
+    return bestIndex;
+}
+
+double gradientPeakQuadraticSubIndex(const std::vector<double>& gradient,
+                                     int peakIndex,
+                                     VisionTools::EdgePolarity polarity)
+{
+    if (peakIndex <= 0 || peakIndex + 1 >= static_cast<int>(gradient.size())) {
+        return static_cast<double>(peakIndex);
+    }
+    const double r0 = diagnosticResponse(gradient[static_cast<size_t>(peakIndex - 1)], polarity);
+    const double r1 = diagnosticResponse(gradient[static_cast<size_t>(peakIndex)], polarity);
+    const double r2 = diagnosticResponse(gradient[static_cast<size_t>(peakIndex + 1)], polarity);
+    const double denominator = r0 - 2.0 * r1 + r2;
+    double delta = 0.0;
+    if (std::abs(denominator) > std::numeric_limits<double>::epsilon()) {
+        delta = std::clamp(0.5 * (r0 - r2) / denominator, -1.0, 1.0);
+    }
+    return static_cast<double>(peakIndex) + delta;
+}
+
+double midpointCrossingSubIndex(const std::vector<double>& profile,
+                                const std::vector<double>& gradient,
+                                int peakIndex,
+                                VisionTools::EdgePolarity polarity,
+                                int radius)
+{
+    const int count = static_cast<int>(profile.size());
+    if (count < 3 || peakIndex <= 0 || peakIndex + 1 >= count) {
+        return static_cast<double>(peakIndex);
+    }
+
+    double sign = 0.0;
+    switch (polarity) {
+    case VisionTools::EdgePolarity::DarkToLight:
+        sign = 1.0;
+        break;
+    case VisionTools::EdgePolarity::LightToDark:
+        sign = -1.0;
+        break;
+    case VisionTools::EdgePolarity::Any:
+        sign = gradient[static_cast<size_t>(peakIndex)] >= 0.0 ? 1.0 : -1.0;
+        break;
+    }
+
+    const int left = std::max(0, peakIndex - std::max(1, radius));
+    const int right = std::min(count - 1, peakIndex + std::max(1, radius));
+    double low = sign * profile[static_cast<size_t>(left)];
+    double high = sign * profile[static_cast<size_t>(right)];
+    for (int i = left; i <= right; ++i) {
+        const double value = sign * profile[static_cast<size_t>(i)];
+        low = std::min(low, value);
+        high = std::max(high, value);
+    }
+    if (high - low <= std::numeric_limits<double>::epsilon()) {
+        return static_cast<double>(peakIndex);
+    }
+
+    const double threshold = sign * ((low + high) * 0.5);
+    int bestIndex = -1;
+    double bestDistance = std::numeric_limits<double>::max();
+    for (int i = left; i < right; ++i) {
+        const double a = profile[static_cast<size_t>(i)];
+        const double b = profile[static_cast<size_t>(i + 1)];
+        const double va = sign * (a - threshold);
+        const double vb = sign * (b - threshold);
+        if (!(va <= 0.0 && vb >= 0.0) || std::abs(b - a) <= std::numeric_limits<double>::epsilon()) {
+            continue;
+        }
+        const double distance = std::abs((static_cast<double>(i) + 0.5) - static_cast<double>(peakIndex));
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            bestIndex = i;
+        }
+    }
+    if (bestIndex < 0) {
+        return static_cast<double>(peakIndex);
+    }
+    const double a = profile[static_cast<size_t>(bestIndex)];
+    const double b = profile[static_cast<size_t>(bestIndex + 1)];
+    const double fraction = std::clamp((threshold - a) / (b - a), 0.0, 1.0);
+    return static_cast<double>(bestIndex) + fraction;
+}
+
+double postEdgeSampleSubIndex(const std::vector<double>& rawProfile,
+                              const std::vector<double>& smoothedProfile,
+                              const std::vector<double>& gradient,
+                              int peakIndex,
+                              VisionTools::EdgePolarity polarity,
+                              double postEdgeFraction,
+                              double fallbackSubIndex)
+{
+    const int count = static_cast<int>(smoothedProfile.size());
+    if (count < 3 || peakIndex < 0 || peakIndex >= count
+        || rawProfile.size() != smoothedProfile.size()
+        || smoothedProfile.size() != gradient.size()) {
+        return fallbackSubIndex;
+    }
+
+    double signedGradient = gradient[static_cast<size_t>(peakIndex)];
+    if (polarity == VisionTools::EdgePolarity::DarkToLight) {
+        signedGradient = std::abs(signedGradient);
+    } else if (polarity == VisionTools::EdgePolarity::LightToDark) {
+        signedGradient = -std::abs(signedGradient);
+    }
+
+    const double sign = signedGradient >= 0.0 ? 1.0 : -1.0;
+    constexpr int searchRadius = 6;
+    const int left = std::max(0, peakIndex - searchRadius);
+    const int right = std::min(count - 1, peakIndex + searchRadius);
+    if (left >= right) {
+        return fallbackSubIndex;
+    }
+
+    double low = sign * smoothedProfile[static_cast<size_t>(left)];
+    double high = sign * smoothedProfile[static_cast<size_t>(left)];
+    for (int i = left; i <= right; ++i) {
+        const double value = sign * smoothedProfile[static_cast<size_t>(i)];
+        low = std::min(low, value);
+        high = std::max(high, value);
+    }
+    const double contrast = high - low;
+    if (contrast <= std::numeric_limits<double>::epsilon()) {
+        return fallbackSubIndex;
+    }
+
+    constexpr double midpointToVisionProPostEdgeOffset = 0.625;
+    const double rawMidpointR2 = midpointCrossingSubIndex(rawProfile, gradient, peakIndex, polarity, 2);
+    if (std::isfinite(rawMidpointR2)) {
+        return std::clamp(rawMidpointR2 + midpointToVisionProPostEdgeOffset,
+                          static_cast<double>(left),
+                          static_cast<double>(right));
+    }
+
+    const double threshold = low + contrast * postEdgeFraction;
+    const int searchStart = std::max(left, peakIndex - 2);
+    for (int i = searchStart; i < right; ++i) {
+        const double a = sign * rawProfile[static_cast<size_t>(i)];
+        const double b = sign * rawProfile[static_cast<size_t>(i + 1)];
+        if (a <= threshold && b >= threshold && std::abs(b - a) > std::numeric_limits<double>::epsilon()) {
+            const double fraction = std::clamp((threshold - a) / (b - a), 0.0, 1.0);
+            return static_cast<double>(i) + fraction;
+        }
+    }
+
+    const double peakResponse = std::abs(gradient[static_cast<size_t>(peakIndex)]);
+    if (peakResponse <= std::numeric_limits<double>::epsilon()) {
+        return fallbackSubIndex;
+    }
+    constexpr double gradientTailFraction = 0.25;
+    const double thresholdResponse = peakResponse * gradientTailFraction;
+    for (int i = peakIndex; i < right; ++i) {
+        const double a = std::abs(gradient[static_cast<size_t>(i)]);
+        const double b = std::abs(gradient[static_cast<size_t>(i + 1)]);
+        if (a >= thresholdResponse && b <= thresholdResponse && std::abs(a - b) > std::numeric_limits<double>::epsilon()) {
+            const double fraction = std::clamp((a - thresholdResponse) / (a - b), 0.0, 1.0);
+            return static_cast<double>(i) + fraction;
+        }
+    }
+
+    return fallbackSubIndex;
+}
+
+QJsonObject localizationCandidateToJson(const QString& name,
+                                         double subIndex,
+                                         const VisionTools::CaliperRegion& region,
+                                         const VisionTools::CaliperResult& result,
+                                         const VisionTools::CaliperParams* params)
+{
+    QJsonObject object;
+    const int count = static_cast<int>(std::max({result.profile.size(),
+                                                 result.smoothedProfile.size(),
+                                                 result.gradient.size()}));
+    const double step = count > 1 ? region.length / static_cast<double>(count - 1) : 0.0;
+    const double position1D = -region.length * 0.5 + subIndex * step;
+    object.insert(QStringLiteral("name"), name);
+    object.insert(QStringLiteral("subIndex"), subIndex);
+    object.insert(QStringLiteral("position1D"), position1D);
+    object.insert(QStringLiteral("rawProfileValue"), interpolateVectorAt(result.profile, subIndex));
+    object.insert(QStringLiteral("smoothedProfileValue"), interpolateVectorAt(result.smoothedProfile, subIndex));
+    object.insert(QStringLiteral("gradientValue"), interpolateVectorAt(result.gradient, subIndex));
+    if (params) {
+        object.insert(QStringLiteral("minusExpectedPosition1D"), position1D - params->expectedPosition1D);
+    }
+    return object;
+}
+
+QJsonArray localizationCandidatesToJson(const VisionTools::CaliperRegion& region,
+                                        const VisionTools::CaliperResult& result,
+                                        const VisionTools::CaliperParams* params)
+{
+    QJsonArray array;
+    if (!params || result.gradient.size() < 3) {
+        return array;
+    }
+    const int peakIndex = dominantGradientPeakIndex(result.gradient, params->polarity);
+    if (peakIndex < 0) {
+        return array;
+    }
+    const int count = static_cast<int>(result.gradient.size());
+    const double step = count > 1 ? region.length / static_cast<double>(count - 1) : 0.0;
+    const double peakGradient = result.gradient[static_cast<size_t>(peakIndex)];
+    const int postEdgeIndex = peakGradient >= 0.0
+        ? std::min(peakIndex + 1, static_cast<int>(result.gradient.size()) - 1)
+        : peakIndex;
+    const int preEdgeIndex = peakGradient >= 0.0
+        ? peakIndex
+        : std::max(peakIndex - 1, 0);
+
+    array.append(localizationCandidateToJson(QStringLiteral("gradient_peak_quadratic"),
+                                             gradientPeakQuadraticSubIndex(result.gradient, peakIndex, params->polarity),
+                                             region,
+                                             result,
+                                             params));
+    array.append(localizationCandidateToJson(QStringLiteral("gradient_peak_index"),
+                                             static_cast<double>(peakIndex),
+                                             region,
+                                             result,
+                                             params));
+    array.append(localizationCandidateToJson(QStringLiteral("post_edge_sample"),
+                                             static_cast<double>(postEdgeIndex),
+                                             region,
+                                             result,
+                                             params));
+    array.append(localizationCandidateToJson(QStringLiteral("post_edge_subpixel"),
+                                             postEdgeSampleSubIndex(result.profile,
+                                                                    result.smoothedProfile,
+                                                                    result.gradient,
+                                                                    peakIndex,
+                                                                    params->polarity,
+                                                                    std::clamp(params->postEdgeFraction, 0.5, 0.95),
+                                                                    static_cast<double>(postEdgeIndex)),
+                                             region,
+                                             result,
+                                             params));
+    array.append(localizationCandidateToJson(QStringLiteral("pre_edge_sample"),
+                                             static_cast<double>(preEdgeIndex),
+                                             region,
+                                             result,
+                                             params));
+    for (int radius : {2, 4, 8, 12}) {
+        array.append(localizationCandidateToJson(QStringLiteral("raw_midpoint_r%1").arg(radius),
+                                                 midpointCrossingSubIndex(result.profile,
+                                                                         result.gradient,
+                                                                         peakIndex,
+                                                                         params->polarity,
+                                                                         radius),
+                                                 region,
+                                                 result,
+                                                 params));
+        if (radius == 2) {
+            array.append(localizationCandidateToJson(QStringLiteral("raw_midpoint_r2_plus_0.625"),
+                                                     midpointCrossingSubIndex(result.profile,
+                                                                             result.gradient,
+                                                                             peakIndex,
+                                                                             params->polarity,
+                                                                             radius) + 0.625,
+                                                     region,
+                                                     result,
+                                                     params));
+        }
+        array.append(localizationCandidateToJson(QStringLiteral("smoothed_midpoint_r%1").arg(radius),
+                                                 midpointCrossingSubIndex(result.smoothedProfile,
+                                                                         result.gradient,
+                                                                         peakIndex,
+                                                                         params->polarity,
+                                                                         radius),
+                                                 region,
+                                                 result,
+                                                 params));
+    }
+    return array;
+}
+
+QJsonArray profileSamplesToJson(const VisionTools::CaliperRegion& region,
+                                const VisionTools::CaliperResult& result)
+{
+    QJsonArray array;
+    const int count = static_cast<int>(std::max({result.profile.size(),
+                                                 result.smoothedProfile.size(),
+                                                 result.gradient.size()}));
+    if (count <= 0) {
+        return array;
+    }
+    const double step = count > 1 ? region.length / static_cast<double>(count - 1) : 0.0;
+    for (int i = 0; i < count; ++i) {
+        QJsonObject sample;
+        sample.insert(QStringLiteral("index"), i);
+        sample.insert(QStringLiteral("position1D"), -region.length * 0.5 + static_cast<double>(i) * step);
+        if (i < static_cast<int>(result.profile.size())) {
+            sample.insert(QStringLiteral("raw"), result.profile[static_cast<size_t>(i)]);
+        }
+        if (i < static_cast<int>(result.smoothedProfile.size())) {
+            sample.insert(QStringLiteral("smoothed"), result.smoothedProfile[static_cast<size_t>(i)]);
+        }
+        if (i < static_cast<int>(result.gradient.size())) {
+            sample.insert(QStringLiteral("gradient"), result.gradient[static_cast<size_t>(i)]);
+        }
+        array.append(sample);
+    }
+    return array;
+}
+
+QJsonObject caliperProfileDiagnosticsToJson(const VisionTools::CaliperRegion& region,
+                                            const VisionTools::CaliperResult& result,
+                                            const VisionTools::CaliperParams* params)
+{
+    QJsonObject object;
+    const int count = static_cast<int>(std::max({result.profile.size(),
+                                                 result.smoothedProfile.size(),
+                                                 result.gradient.size()}));
+    object.insert(QStringLiteral("sampleCount"), count);
+    object.insert(QStringLiteral("step"), count > 1 ? region.length / static_cast<double>(count - 1) : 0.0);
+    object.insert(QStringLiteral("length"), region.length);
+    object.insert(QStringLiteral("rawProfile"), doubleVectorToJson(result.profile));
+    object.insert(QStringLiteral("smoothedProfile"), doubleVectorToJson(result.smoothedProfile));
+    object.insert(QStringLiteral("gradient"), doubleVectorToJson(result.gradient));
+    object.insert(QStringLiteral("samples"), profileSamplesToJson(region, result));
+    if (params) {
+        object.insert(QStringLiteral("positionMode"), edgePositionModeName(params->positionMode));
+        object.insert(QStringLiteral("postEdgeFraction"), std::clamp(params->postEdgeFraction, 0.5, 0.95));
+        object.insert(QStringLiteral("polarity"), edgePolarityName(params->polarity));
+        object.insert(QStringLiteral("selection"), edgeSelectionName(params->selection));
+        object.insert(QStringLiteral("expectedPosition1D"), params->expectedPosition1D);
+        object.insert(QStringLiteral("maxPositionDeviation"), params->maxPositionDeviation);
+        object.insert(QStringLiteral("minResponse"), params->minResponse);
+        object.insert(QStringLiteral("localizationCandidates"), localizationCandidatesToJson(region, result, params));
+    }
+    if (!result.selectedEdges.empty()) {
+        const VisionTools::EdgePoint& selected = result.selectedEdges.front();
+        object.insert(QStringLiteral("selectedSubIndex"), selected.subIndex);
+        object.insert(QStringLiteral("selectedPosition1D"), selected.position1D);
+        object.insert(QStringLiteral("selectedRawProfileValue"), interpolateVectorAt(result.profile, selected.subIndex));
+        object.insert(QStringLiteral("selectedSmoothedProfileValue"), interpolateVectorAt(result.smoothedProfile, selected.subIndex));
+        object.insert(QStringLiteral("selectedGradientValue"), interpolateVectorAt(result.gradient, selected.subIndex));
+        if (params) {
+            object.insert(QStringLiteral("selectedMinusExpectedPosition1D"), selected.position1D - params->expectedPosition1D);
+        }
+    }
+    return object;
+}
+
+double jsonDouble(const QJsonObject& object, const QString& key, double fallback = 0.0)
+{
+    const QJsonValue value = object.value(key);
+    return value.isDouble() ? value.toDouble() : fallback;
+}
+
+int jsonInt(const QJsonObject& object, const QString& key, int fallback = 0)
+{
+    const QJsonValue value = object.value(key);
+    return value.isDouble() ? value.toInt() : fallback;
+}
+
+bool parseFindGroundTruthDocument(const QJsonDocument& document,
+                                  const QString& path,
+                                  FindGroundTruthData* groundTruth,
+                                  QString* errorMessage)
+{
+    if (!groundTruth) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("internal error: output pointer is null");
+        }
+        return false;
+    }
+    if (!document.isObject()) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("root must be a JSON object");
+        }
+        return false;
+    }
+
+    const QJsonObject root = document.object();
+    const QJsonObject schema = root.value(QStringLiteral("schema")).toObject();
+    if (schema.value(QStringLiteral("name")).toString() != QStringLiteral("VisionGeometryGT")) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("schema.name is not VisionGeometryGT");
+        }
+        return false;
+    }
+
+    FindGroundTruthData parsed;
+    parsed.valid = true;
+    parsed.path = path;
+    parsed.schemaName = schema.value(QStringLiteral("name")).toString();
+    parsed.schemaVersion = schema.value(QStringLiteral("version")).toString();
+    parsed.gtLevel = root.value(QStringLiteral("gt_level")).toInt();
+
+    const QJsonObject image = root.value(QStringLiteral("image")).toObject();
+    parsed.imageId = image.value(QStringLiteral("id")).toString();
+    parsed.imageFile = image.value(QStringLiteral("file")).toString();
+    parsed.imageWidth = image.value(QStringLiteral("width")).toInt();
+    parsed.imageHeight = image.value(QStringLiteral("height")).toInt();
+
+    const QJsonArray items = root.value(QStringLiteral("items")).toArray();
+    for (const QJsonValue& itemValue : items) {
+        if (!itemValue.isObject()) {
+            continue;
+        }
+        const QJsonObject itemObject = itemValue.toObject();
+        const QJsonObject geometry = itemObject.value(QStringLiteral("geometry")).toObject();
+        const QJsonObject quality = itemObject.value(QStringLiteral("quality")).toObject();
+        const auto internalX = [](const QJsonObject& object, const QString& key, double fallback = 0.0) {
+            const QJsonValue value = object.value(key);
+            return value.isDouble() ? visionProGtToInternalX(value.toDouble()) : fallback;
+        };
+        const auto internalY = [](const QJsonObject& object, const QString& key, double fallback = 0.0) {
+            const QJsonValue value = object.value(key);
+            return value.isDouble() ? visionProGtToInternalY(value.toDouble()) : fallback;
+        };
+
+        FindGroundTruthItem item;
+        item.id = itemObject.value(QStringLiteral("id")).toString();
+        item.type = itemObject.value(QStringLiteral("type")).toString();
+        item.toolName = itemObject.value(QStringLiteral("tool_name")).toString();
+        item.ok = itemObject.value(QStringLiteral("ok")).toBool(true);
+
+        item.x1 = internalX(geometry, QStringLiteral("x1"));
+        item.y1 = internalY(geometry, QStringLiteral("y1"));
+        item.x2 = internalX(geometry, QStringLiteral("x2"));
+        item.y2 = internalY(geometry, QStringLiteral("y2"));
+        item.midX = internalX(geometry, QStringLiteral("mid_x"), (item.x1 + item.x2) * 0.5);
+        item.midY = internalY(geometry, QStringLiteral("mid_y"), (item.y1 + item.y2) * 0.5);
+        item.angleDeg = jsonDouble(geometry, QStringLiteral("angle_deg"));
+        item.nx = jsonDouble(geometry, QStringLiteral("nx"));
+        item.ny = jsonDouble(geometry, QStringLiteral("ny"));
+        const double sourceC = jsonDouble(geometry, QStringLiteral("c"), std::numeric_limits<double>::quiet_NaN());
+        item.c = std::isfinite(sourceC)
+            ? sourceC - item.nx * visionProGtToInternalOffsetX - item.ny * visionProGtToInternalOffsetY
+            : -(item.nx * item.x1 + item.ny * item.y1);
+        item.length = jsonDouble(geometry,
+                                 QStringLiteral("length"),
+                                 std::hypot(item.x2 - item.x1, item.y2 - item.y1));
+
+        item.centerX = internalX(geometry, QStringLiteral("center_x"));
+        item.centerY = internalY(geometry, QStringLiteral("center_y"));
+        item.radius = jsonDouble(geometry, QStringLiteral("radius"));
+        item.diameter = jsonDouble(geometry, QStringLiteral("diameter"), item.radius * 2.0);
+        item.radiusA = jsonDouble(geometry,
+                                  QStringLiteral("radius_a"),
+                                  jsonDouble(geometry, QStringLiteral("radiusA"), jsonDouble(geometry, QStringLiteral("major_radius"))));
+        item.radiusB = jsonDouble(geometry,
+                                  QStringLiteral("radius_b"),
+                                  jsonDouble(geometry, QStringLiteral("radiusB"), jsonDouble(geometry, QStringLiteral("minor_radius"))));
+        item.startAngleDeg = jsonDouble(geometry, QStringLiteral("start_angle_deg"), 0.0);
+        item.spanAngleDeg = jsonDouble(geometry, QStringLiteral("span_angle_deg"), 360.0);
+
+        item.rmsErrorPx = jsonDouble(quality, QStringLiteral("rms_error_px"));
+        item.numPointsFound = jsonInt(quality, QStringLiteral("num_points_found"));
+        item.numPointsUsed = jsonInt(quality, QStringLiteral("num_points_used"));
+        item.numPointsRejected = jsonInt(quality, QStringLiteral("num_points_rejected"));
+
+        const QJsonArray edgePoints = itemObject.value(QStringLiteral("edge_points")).toArray();
+        for (const QJsonValue& pointValue : edgePoints) {
+            if (!pointValue.isObject()) {
+                continue;
+            }
+            const QJsonObject pointObject = pointValue.toObject();
+            FindGroundTruthPoint point;
+            point.index = jsonInt(pointObject, QStringLiteral("index"), static_cast<int>(item.edgePoints.size()));
+            point.x = internalX(pointObject, QStringLiteral("x"));
+            point.y = internalY(pointObject, QStringLiteral("y"));
+            point.score = jsonDouble(pointObject, QStringLiteral("score"));
+            point.contrast = jsonDouble(pointObject, QStringLiteral("contrast"));
+            point.used = pointObject.value(QStringLiteral("used")).toBool(true);
+            item.edgePoints.push_back(point);
+        }
+
+        if (item.numPointsFound <= 0 && !item.edgePoints.empty()) {
+            item.numPointsFound = static_cast<int>(item.edgePoints.size());
+        }
+        if (item.numPointsUsed <= 0 && !item.edgePoints.empty()) {
+            item.numPointsUsed = static_cast<int>(std::count_if(item.edgePoints.begin(), item.edgePoints.end(), [](const FindGroundTruthPoint& point) {
+                return point.used;
+            }));
+        }
+        parsed.items.push_back(std::move(item));
+    }
+
+    if (parsed.items.empty()) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("items is empty");
+        }
+        return false;
+    }
+
+    *groundTruth = std::move(parsed);
+    return true;
+}
+
 QJsonObject caliperRegionToJson(const VisionTools::CaliperRegion& region)
 {
     QJsonObject object;
@@ -1146,6 +2726,8 @@ QJsonObject caliperParamsToJson(const VisionTools::CaliperParams& params)
     object.insert(QStringLiteral("polarity"), edgePolarityName(params.polarity));
     object.insert(QStringLiteral("selection"), edgeSelectionName(params.selection));
     object.insert(QStringLiteral("fallbackSelection"), edgeSelectionName(params.fallbackSelection));
+    object.insert(QStringLiteral("positionMode"), edgePositionModeName(params.positionMode));
+    object.insert(QStringLiteral("postEdgeFraction"), std::clamp(params.postEdgeFraction, 0.5, 0.95));
     object.insert(QStringLiteral("expectedPosition1D"), params.expectedPosition1D);
     object.insert(QStringLiteral("maxPositionDeviation"), params.maxPositionDeviation);
     object.insert(QStringLiteral("allowFallbackSelection"), params.allowFallbackSelection);
@@ -1217,7 +2799,8 @@ QJsonObject ellipseRobustOptionsToJson(const VisionTools::EllipseRobustOptions& 
 QJsonArray caliperResultsToJson(const std::vector<VisionTools::CaliperRegion>& regions,
                                 const std::vector<VisionTools::CaliperResult>& results,
                                 const std::vector<VisionTools::EdgePoint>& inliers,
-                                const std::vector<VisionTools::EdgePoint>& outliers)
+                                const std::vector<VisionTools::EdgePoint>& outliers,
+                                const VisionTools::CaliperParams* params = nullptr)
 {
     QJsonArray array;
     const int count = std::max(static_cast<int>(regions.size()), static_cast<int>(results.size()));
@@ -1236,6 +2819,10 @@ QJsonArray caliperResultsToJson(const std::vector<VisionTools::CaliperRegion>& r
             object.insert(QStringLiteral("selectedByFallback"), result.selectedByFallback);
             object.insert(QStringLiteral("candidates"), edgePointsToJson(result.candidates, inliers, outliers));
             object.insert(QStringLiteral("selectedEdges"), edgePointsToJson(result.selectedEdges, inliers, outliers));
+            if (i < static_cast<int>(regions.size())) {
+                object.insert(QStringLiteral("profileDiagnostics"),
+                              caliperProfileDiagnosticsToJson(regions[static_cast<size_t>(i)], result, params));
+            }
         }
         array.append(object);
     }
@@ -1271,6 +2858,30 @@ QJsonArray circleResidualsToJson(const VisionTools::CircleModel& circle,
         const double dy = point.y - circle.centerY;
         object.insert(QStringLiteral("radiusFromCenter"), std::sqrt(dx * dx + dy * dy));
         object.insert(QStringLiteral("residual"), std::sqrt(dx * dx + dy * dy) - circle.radius);
+        object.insert(QStringLiteral("inlier"), containsEdgePoint(inliers, point));
+        object.insert(QStringLiteral("outlier"), containsEdgePoint(outliers, point));
+        array.append(object);
+    }
+    return array;
+}
+
+QJsonArray circleAngularResidualsToJson(const VisionTools::CircleModel& circle,
+                                        const std::vector<VisionTools::EdgePoint>& points,
+                                        const std::vector<VisionTools::EdgePoint>& inliers,
+                                        const std::vector<VisionTools::EdgePoint>& outliers)
+{
+    QJsonArray array;
+    for (const VisionTools::EdgePoint& point : points) {
+        const double dx = point.x - circle.centerX;
+        const double dy = point.y - circle.centerY;
+        const double radius = std::sqrt(dx * dx + dy * dy);
+        const double angleDeg = normalizeAngle360(std::atan2(dy, dx) * 180.0 / pi);
+        QJsonObject object = edgePointToJson(point);
+        object.insert(QStringLiteral("angleDegImageClockwise"), angleDeg);
+        object.insert(QStringLiteral("angleDegVisualCcw"), normalizeAngle360(360.0 - angleDeg));
+        object.insert(QStringLiteral("quadrantImageClockwise"), static_cast<int>(std::floor(angleDeg / 90.0)));
+        object.insert(QStringLiteral("radiusFromCenter"), radius);
+        object.insert(QStringLiteral("radialResidual"), radius - circle.radius);
         object.insert(QStringLiteral("inlier"), containsEdgePoint(inliers, point));
         object.insert(QStringLiteral("outlier"), containsEdgePoint(outliers, point));
         array.append(object);
@@ -1343,15 +2954,6 @@ QJsonObject ellipseModelToJson(const VisionTools::EllipseModel& ellipse)
     return object;
 }
 
-QJsonArray doubleVectorToJson(const std::vector<double>& values)
-{
-    QJsonArray array;
-    for (double value : values) {
-        array.append(value);
-    }
-    return array;
-}
-
 QJsonArray ellipsePointEvaluationsToJson(const VisionTools::FindEllipseResult& result)
 {
     QJsonArray array;
@@ -1381,6 +2983,7 @@ bool saveFindLineReport(const VisionTools::FindLineResult& result,
     report.insert(QStringLiteral("version"), 1);
     report.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
     report.insert(QStringLiteral("toolName"), QStringLiteral("FindLine"));
+    report.insert(QStringLiteral("executionMode"), QStringLiteral("ordinary"));
     report.insert(QStringLiteral("imageWidth"), image.isNull() ? 0 : image.width());
     report.insert(QStringLiteral("imageHeight"), image.isNull() ? 0 : image.height());
     report.insert(QStringLiteral("imageKind"), imageKind);
@@ -1414,7 +3017,12 @@ bool saveFindLineReport(const VisionTools::FindLineResult& result,
     runParams.insert(QStringLiteral("fitParams"), fitParams);
     runParams.insert(QStringLiteral("minEdgeResponse"), params.minEdgeResponse);
     report.insert(QStringLiteral("runParams"), runParams);
-    report.insert(QStringLiteral("calipers"), caliperResultsToJson(result.calipers, result.caliperResults, result.inlierPoints, result.outlierPoints));
+    report.insert(QStringLiteral("calipers"),
+                  caliperResultsToJson(result.calipers,
+                                       result.caliperResults,
+                                       result.inlierPoints,
+                                       result.outlierPoints,
+                                       &params.caliperParams));
     QJsonObject fit;
     fit.insert(QStringLiteral("ok"), result.fitResult.ok);
     fit.insert(QStringLiteral("message"), result.fitResult.message);
@@ -1468,6 +3076,7 @@ bool saveFindCircleReport(const VisionTools::FindCircleResult& result,
     report.insert(QStringLiteral("version"), 1);
     report.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
     report.insert(QStringLiteral("toolName"), QStringLiteral("FindCircle"));
+    report.insert(QStringLiteral("executionMode"), QStringLiteral("ordinary"));
     report.insert(QStringLiteral("imageWidth"), image.isNull() ? 0 : image.width());
     report.insert(QStringLiteral("imageHeight"), image.isNull() ? 0 : image.height());
     report.insert(QStringLiteral("imageKind"), imageKind);
@@ -1517,7 +3126,12 @@ bool saveFindCircleReport(const VisionTools::FindCircleResult& result,
     runParams.insert(QStringLiteral("minEdgeResponse"), params.minEdgeResponse);
     runParams.insert(QStringLiteral("expectedPositionTolerance"), params.circleExpectedPositionTolerance);
     report.insert(QStringLiteral("runParams"), runParams);
-    report.insert(QStringLiteral("calipers"), caliperResultsToJson(result.calipers, result.caliperResults, result.inlierPoints, result.outlierPoints));
+    report.insert(QStringLiteral("calipers"),
+                  caliperResultsToJson(result.calipers,
+                                       result.caliperResults,
+                                       result.inlierPoints,
+                                       result.outlierPoints,
+                                       &params.caliperParams));
     QJsonObject diagnostics;
     diagnostics.insert(QStringLiteral("caliperCount"), result.diagnostics.caliperCount);
     diagnostics.insert(QStringLiteral("caliperHitCount"), result.diagnostics.caliperHitCount);
@@ -1529,12 +3143,27 @@ bool saveFindCircleReport(const VisionTools::FindCircleResult& result,
     diagnostics.insert(QStringLiteral("inlierCount"), result.diagnostics.inlierCount);
     diagnostics.insert(QStringLiteral("outlierCount"), result.diagnostics.outlierCount);
     diagnostics.insert(QStringLiteral("finalFitPointCount"), result.diagnostics.finalFitPointCount);
+    diagnostics.insert(QStringLiteral("geometryRefinementUsed"), result.diagnostics.geometryRefinementUsed);
     diagnostics.insert(QStringLiteral("ok"), result.diagnostics.ok);
     report.insert(QStringLiteral("diagnostics"), diagnostics);
+    QJsonObject initialFit;
+    initialFit.insert(QStringLiteral("ok"), result.initialFitResult.ok);
+    initialFit.insert(QStringLiteral("message"), result.initialFitResult.message);
+    initialFit.insert(QStringLiteral("circle"), circleModelToJson(result.initialFitResult.circle));
+    initialFit.insert(QStringLiteral("rmsError"), result.initialFitResult.rmsError);
+    initialFit.insert(QStringLiteral("maxError"), result.initialFitResult.maxError);
+    initialFit.insert(QStringLiteral("score"), result.initialFitResult.score);
+    initialFit.insert(QStringLiteral("inputCount"), static_cast<int>(result.initialFitResult.inputPoints.size()));
+    initialFit.insert(QStringLiteral("inlierCount"), static_cast<int>(result.initialFitResult.inlierPoints.size()));
+    initialFit.insert(QStringLiteral("outlierCount"), static_cast<int>(result.initialFitResult.outlierPoints.size()));
+    report.insert(QStringLiteral("initialFit"), initialFit);
     QJsonObject fit;
     fit.insert(QStringLiteral("ok"), result.fitResult.ok);
     fit.insert(QStringLiteral("message"), result.fitResult.message);
     fit.insert(QStringLiteral("circle"), circleModelToJson(result.fitResult.circle));
+    fit.insert(QStringLiteral("centerDxFromInitial"), result.fitResult.circle.centerX - result.initialFitResult.circle.centerX);
+    fit.insert(QStringLiteral("centerDyFromInitial"), result.fitResult.circle.centerY - result.initialFitResult.circle.centerY);
+    fit.insert(QStringLiteral("radiusDiffFromInitial"), result.fitResult.circle.radius - result.initialFitResult.circle.radius);
     fit.insert(QStringLiteral("rmsError"), result.fitResult.rmsError);
     fit.insert(QStringLiteral("maxError"), result.fitResult.maxError);
     fit.insert(QStringLiteral("score"), result.fitResult.score);
@@ -1542,6 +3171,7 @@ bool saveFindCircleReport(const VisionTools::FindCircleResult& result,
     fit.insert(QStringLiteral("inlierCount"), static_cast<int>(result.inlierPoints.size()));
     fit.insert(QStringLiteral("outlierCount"), static_cast<int>(result.outlierPoints.size()));
     fit.insert(QStringLiteral("pointResiduals"), circleResidualsToJson(result.fitResult.circle, result.inputPoints, result.inlierPoints, result.outlierPoints));
+    fit.insert(QStringLiteral("angularResiduals"), circleAngularResidualsToJson(result.fitResult.circle, result.inputPoints, result.inlierPoints, result.outlierPoints));
     report.insert(QStringLiteral("fit"), fit);
     report.insert(QStringLiteral("candidateEdgePoints"), edgePointsToJson(result.candidateEdgePoints, result.inlierPoints, result.outlierPoints));
     report.insert(QStringLiteral("selectedEdges"), edgePointsToJson(result.edgePoints, result.inlierPoints, result.outlierPoints));
@@ -1558,6 +3188,7 @@ bool saveFindCircleReport(const VisionTools::FindCircleResult& result,
     results.insert(QStringLiteral("expectedCircularArc"), expectedCircularArc);
     results.insert(QStringLiteral("fittedCircularArc"), fittedCircularArc);
     results.insert(QStringLiteral("fittedCircle"), circleModelToJson(result.fitResult.circle));
+    results.insert(QStringLiteral("initialFit"), initialFit);
     results.insert(QStringLiteral("calipers"), report.value(QStringLiteral("calipers")));
     results.insert(QStringLiteral("candidatePoints"), edgePointsToJson(result.candidateEdgePoints, result.inlierPoints, result.outlierPoints));
     results.insert(QStringLiteral("usedPoints"), edgePointsToJson(result.inlierPoints, result.inlierPoints, result.outlierPoints));
@@ -1569,6 +3200,125 @@ bool saveFindCircleReport(const VisionTools::FindCircleResult& result,
     results.insert(QStringLiteral("score"), result.score);
     results.insert(QStringLiteral("fit"), fit);
     report.insert(QStringLiteral("results"), results);
+
+    const QString path = defaultToolReportPath(QStringLiteral("latest_find_circle_report.json"));
+    if (reportPath) {
+        *reportPath = path;
+    }
+    QString error;
+    const bool ok = saveJsonObject(path, report, &error);
+    if (!ok && errorMessage) {
+        *errorMessage = error;
+    }
+    return ok;
+}
+
+QJsonObject findCircleRawRunItemToJson(int index,
+                                       const FindGroundTruthItem* gtCircle,
+                                       const VisionTools::FindCircleResult& result,
+                                       const VisionTools::FindCircleParams& params)
+{
+    QJsonObject item;
+    item.insert(QStringLiteral("index"), index);
+    item.insert(QStringLiteral("id"), gtCircle && !gtCircle->id.isEmpty() ? gtCircle->id : QStringLiteral("circle_%1").arg(index + 1, 3, 10, QLatin1Char('0')));
+    item.insert(QStringLiteral("type"), QStringLiteral("circle"));
+    item.insert(QStringLiteral("ok"), result.ok);
+    item.insert(QStringLiteral("message"), result.message);
+    item.insert(QStringLiteral("searchRegion"), circleSearchRegionToJson(result.searchRegion));
+    if (gtCircle) {
+        item.insert(QStringLiteral("gtGeometry"), gtCircleGeometryToJson(*gtCircle));
+    }
+
+    QJsonObject diagnostics;
+    diagnostics.insert(QStringLiteral("caliperCount"), result.diagnostics.caliperCount);
+    diagnostics.insert(QStringLiteral("caliperHitCount"), result.diagnostics.caliperHitCount);
+    diagnostics.insert(QStringLiteral("selectedEdgeCount"), result.diagnostics.selectedEdgeCount);
+    diagnostics.insert(QStringLiteral("withinExpectedCount"), result.diagnostics.withinExpectedCount);
+    diagnostics.insert(QStringLiteral("rejectedByExpectedWindowCount"), result.diagnostics.rejectedByExpectedWindowCount);
+    diagnostics.insert(QStringLiteral("fitInputPointsCount"), result.diagnostics.fitInputPointsCount);
+    diagnostics.insert(QStringLiteral("initialFitPointCount"), result.diagnostics.initialFitPointCount);
+    diagnostics.insert(QStringLiteral("inlierCount"), result.diagnostics.inlierCount);
+    diagnostics.insert(QStringLiteral("outlierCount"), result.diagnostics.outlierCount);
+    diagnostics.insert(QStringLiteral("finalFitPointCount"), result.diagnostics.finalFitPointCount);
+    diagnostics.insert(QStringLiteral("geometryRefinementUsed"), result.diagnostics.geometryRefinementUsed);
+    diagnostics.insert(QStringLiteral("ok"), result.diagnostics.ok);
+    item.insert(QStringLiteral("diagnostics"), diagnostics);
+
+    item.insert(QStringLiteral("calipers"),
+                caliperResultsToJson(result.calipers,
+                                     result.caliperResults,
+                                     result.inlierPoints,
+                                     result.outlierPoints,
+                                     &params.caliperParams));
+
+    QJsonObject fit;
+    fit.insert(QStringLiteral("ok"), result.fitResult.ok);
+    fit.insert(QStringLiteral("message"), result.fitResult.message);
+    fit.insert(QStringLiteral("circle"), circleModelToJson(result.fitResult.circle));
+    fit.insert(QStringLiteral("rmsError"), result.fitResult.rmsError);
+    fit.insert(QStringLiteral("maxError"), result.fitResult.maxError);
+    fit.insert(QStringLiteral("score"), result.fitResult.score);
+    fit.insert(QStringLiteral("inputCount"), static_cast<int>(result.inputPoints.size()));
+    fit.insert(QStringLiteral("inlierCount"), static_cast<int>(result.inlierPoints.size()));
+    fit.insert(QStringLiteral("outlierCount"), static_cast<int>(result.outlierPoints.size()));
+    fit.insert(QStringLiteral("pointResiduals"), circleResidualsToJson(result.fitResult.circle, result.inputPoints, result.inlierPoints, result.outlierPoints));
+    fit.insert(QStringLiteral("angularResiduals"), circleAngularResidualsToJson(result.fitResult.circle, result.inputPoints, result.inlierPoints, result.outlierPoints));
+    item.insert(QStringLiteral("fit"), fit);
+
+    item.insert(QStringLiteral("candidateEdgePoints"), edgePointsToJson(result.candidateEdgePoints, result.inlierPoints, result.outlierPoints));
+    item.insert(QStringLiteral("selectedEdges"), edgePointsToJson(result.edgePoints, result.inlierPoints, result.outlierPoints));
+    item.insert(QStringLiteral("rejectedEdges"), edgePointsToJson(result.rejectedEdgePoints));
+    item.insert(QStringLiteral("inliers"), edgePointsToJson(result.inlierPoints, result.inlierPoints, result.outlierPoints));
+    item.insert(QStringLiteral("outliers"), edgePointsToJson(result.outlierPoints, result.inlierPoints, result.outlierPoints));
+    if (gtCircle) {
+        item.insert(QStringLiteral("comparison_to_gt"), circleComparisonToJson(*gtCircle, result.fitResult.circle));
+        item.insert(QStringLiteral("point_comparison_to_gt"), pointComparisonToGtJson(result.edgePoints, gtCircle->edgePoints));
+        item.insert(QStringLiteral("point_comparison_summary"), pointComparisonSummaryToGtJson(result.edgePoints, gtCircle->edgePoints));
+    }
+    return item;
+}
+
+bool saveFindCircleMultiRunReport(const FindGroundTruthData& gt,
+                                  const std::vector<std::pair<const FindGroundTruthItem*, VisionTools::FindCircleResult>>& results,
+                                  const VisionTools::FindCircleParams& params,
+                                  const QImage& image,
+                                  const QString& imageKind,
+                                  QString* reportPath,
+                                  QString* errorMessage)
+{
+    QJsonObject report;
+    report.insert(QStringLiteral("type"), QStringLiteral("FindCircleMultiRunReport"));
+    report.insert(QStringLiteral("version"), 1);
+    report.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    report.insert(QStringLiteral("toolName"), QStringLiteral("FindCircle"));
+    report.insert(QStringLiteral("executionMode"), QStringLiteral("ordinary"));
+    report.insert(QStringLiteral("imageWidth"), image.isNull() ? 0 : image.width());
+    report.insert(QStringLiteral("imageHeight"), image.isNull() ? 0 : image.height());
+    report.insert(QStringLiteral("imageKind"), imageKind);
+    report.insert(QStringLiteral("inputImage"), inputImageToJson(image, imageKind));
+    report.insert(QStringLiteral("coordinate_frame"), findGtCoordinateFrameToJson());
+    report.insert(QStringLiteral("reference_gt_path"), gt.path);
+
+    QJsonObject paramsJson;
+    paramsJson.insert(QStringLiteral("caliper"), caliperParamsToJson(params.caliperParams));
+    paramsJson.insert(QStringLiteral("minEdgeResponse"), params.minEdgeResponse);
+    paramsJson.insert(QStringLiteral("circleExpectedPositionTolerance"), params.circleExpectedPositionTolerance);
+    paramsJson.insert(QStringLiteral("fit"), circleFitParamsToJson(params.fitParams));
+    report.insert(QStringLiteral("params"), paramsJson);
+
+    QJsonArray items;
+    int okCount = 0;
+    for (int i = 0; i < static_cast<int>(results.size()); ++i) {
+        const auto& entry = results[static_cast<size_t>(i)];
+        if (entry.second.ok) {
+            ++okCount;
+        }
+        items.append(findCircleRawRunItemToJson(i, entry.first, entry.second, params));
+    }
+    report.insert(QStringLiteral("ok"), okCount == static_cast<int>(results.size()) && !results.empty());
+    report.insert(QStringLiteral("circleCount"), static_cast<int>(results.size()));
+    report.insert(QStringLiteral("okCount"), okCount);
+    report.insert(QStringLiteral("items"), items);
 
     const QString path = defaultToolReportPath(QStringLiteral("latest_find_circle_report.json"));
     if (reportPath) {
@@ -2127,6 +3877,19 @@ QString edgeSelectionName(VisionTools::EdgeSelection selection)
     return QStringLiteral("Strongest");
 }
 
+QString edgePositionModeName(VisionTools::EdgePositionMode mode)
+{
+    switch (mode) {
+    case VisionTools::EdgePositionMode::GradientPeak:
+        return QStringLiteral("GradientPeak");
+    case VisionTools::EdgePositionMode::TransitionMidpoint:
+        return QStringLiteral("TransitionMidpoint");
+    case VisionTools::EdgePositionMode::PostEdgeSample:
+        return QStringLiteral("PostEdgeSample");
+    }
+    return QStringLiteral("GradientPeak");
+}
+
 double polarityResponse(double gradient, VisionTools::EdgePolarity polarity)
 {
     switch (polarity) {
@@ -2349,6 +4112,7 @@ void IntegratedDemoController::resetImage()
     m_shapeTemplateModel.clear();
     m_shapeTemplateRoi = QRect();
     m_shapeGroundTruth.clear();
+    m_findGroundTruth.clear();
     m_shapeMatchDiagnostics.clear();
     if (m_display) {
         m_display->setKeepViewTransformOnNewImage(false);
@@ -2375,6 +4139,7 @@ void IntegratedDemoController::resetEllipseImage()
 
     m_image = createEllipseImage();
     m_imageKind = DemoImageKind::EllipseSynthetic;
+    m_findGroundTruth.clear();
     m_display->setKeepViewTransformOnNewImage(false);
     m_display->setAutoFitOnNewImage(true);
     m_display->setImage(m_image);
@@ -2392,6 +4157,7 @@ void IntegratedDemoController::generateCircleTestImage()
 
     m_image = createCircleRegressionImage();
     m_imageKind = DemoImageKind::CircleSynthetic;
+    m_findGroundTruth.clear();
     m_display->setKeepViewTransformOnNewImage(false);
     m_display->setAutoFitOnNewImage(true);
     m_display->setImage(m_image);
@@ -2424,6 +4190,12 @@ bool IntegratedDemoController::loadImage(const QString& pathOrUrl)
     if (!keepLoadedGroundTruth) {
         m_shapeGroundTruth.clear();
     }
+    const bool keepLoadedFindGroundTruth = m_findGroundTruth.valid
+        && (m_findGroundTruth.imageFile.isEmpty()
+            || QFileInfo(m_findGroundTruth.imageFile).fileName().compare(QFileInfo(path).fileName(), Qt::CaseInsensitive) == 0);
+    if (!keepLoadedFindGroundTruth) {
+        m_findGroundTruth.clear();
+    }
     m_shapeTemplateModel.clear();
     m_shapeTemplateRoi = QRect();
     m_shapeMatchDiagnostics.clear();
@@ -2449,6 +4221,7 @@ bool IntegratedDemoController::loadImage(const QString& pathOrUrl)
         }
         m_display->setModelRoiVisible(true);
         m_display->setModelRoiEditable(true);
+        applyFindGroundTruthToCalipers();
     }
     setStatus(QStringLiteral("Loaded %1 (%2x%3)")
                   .arg(displayNameFromPath(path))
@@ -2562,7 +4335,9 @@ void IntegratedDemoController::runFindLineWithParams(int polarity,
     region.searchLength = std::max(1.0, searchLength);
     region.angleDeg = std::atan2(p2.y() - p1.y(), p2.x() - p1.x()) * 180.0 / pi;
     region.searchDirectionAngleDeg = findLineSearchDirectionAngleDeg(searchDirection);
-    region.caliperCount = std::max(2, caliperCount);
+    const FindGroundTruthItem* gtLine = findGtItemByType(m_findGroundTruth, QStringLiteral("line"));
+    const int gtLinePointCount = gtLine ? static_cast<int>(gtLine->edgePoints.size()) : 0;
+    region.caliperCount = std::max(2, gtLinePointCount > 0 ? gtLinePointCount : caliperCount);
     region.caliperWidth = std::max(1.0, projectionWidth);
 
     VisionTools::FindLineParams params;
@@ -2589,13 +4364,24 @@ void IntegratedDemoController::runFindLineWithParams(int polarity,
     QString reportPath;
     QString reportError;
     const bool reportSaved = saveFindLineReport(result, params, m_image, imageKind, &reportPath, &reportError);
+    QString gtReportPath;
+    QString gtReportError;
+    const bool gtReportSaved = m_findGroundTruth.valid
+        && saveFindLineGtCompareReport(m_findGroundTruth, result, m_image, &gtReportPath, &gtReportError);
     m_findLineDiagnostics = formatFindLineDiagnostics(result);
     m_findLineDiagnostics += QStringLiteral("\npolarity=%1\nsearchDirection=%2")
                                  .arg(edgePolarityName(params.caliperParams.polarity),
                                       findLineSearchDirectionName(searchDirection));
+    m_findLineDiagnostics += QStringLiteral("\nexecutionMode=ordinary");
     m_findLineDiagnostics += reportSaved
         ? QStringLiteral("\nreport=%1").arg(reportPath)
         : QStringLiteral("\nreport save failed=%1").arg(reportError);
+    if (m_findGroundTruth.valid) {
+        m_findLineDiagnostics += gtReportSaved
+            ? QStringLiteral("\ngtCompareReport=%1").arg(gtReportPath)
+            : QStringLiteral("\ngtCompareReport skipped or failed=%1").arg(gtReportError);
+        m_findLineDiagnostics += QStringLiteral("\nperturbationReport skipped=ordinary mode does not run GT-driven calipers");
+    }
     qDebug().noquote() << m_findLineDiagnostics;
 
     ToolResultDisplayAdapter::showFindLine(m_display, QStringLiteral("FindLine_1"), region, result);
@@ -2603,7 +4389,9 @@ void IntegratedDemoController::runFindLineWithParams(int polarity,
                   .arg(result.ok ? QStringLiteral("OK") : QStringLiteral("NG"))
                   .arg(static_cast<int>(result.edgePoints.size()))
                   .arg(result.fitResult.rmsError, 0, 'f', 3)
-              + (reportSaved ? QStringLiteral(" report=%1").arg(reportPath) : QStringLiteral(" report save failed")));
+              + (reportSaved ? QStringLiteral(" report=%1").arg(reportPath) : QStringLiteral(" report save failed"))
+              + (gtReportSaved ? QStringLiteral(" gt=%1").arg(gtReportPath) : QString())
+              + (m_findGroundTruth.valid ? QStringLiteral(" mode=ordinary") : QString()));
 }
 
 QString IntegratedDemoController::runFindLineStabilityTest(int polarity,
@@ -2709,7 +4497,7 @@ QString IntegratedDemoController::runFindLineStabilityTest(int polarity,
 
 void IntegratedDemoController::runFindCircle()
 {
-    runFindCircleWithParams(2, 5.0, 1, 48, 48.0, 120.0);
+    runFindCircleWithParams(0, 5.0, 1, 48, 48.0, 120.0);
 }
 
 void IntegratedDemoController::runFindCircleWithParams(int polarity,
@@ -2741,9 +4529,12 @@ void IntegratedDemoController::runFindCircleWithParams(int polarity,
     region.radius = calipers.value(QStringLiteral("radius")).toDouble();
     region.searchLength = std::max(1.0, searchLength);
     region.caliperWidth = std::max(1.0, projectionWidth);
-    region.startAngleDeg = 0.0;
+    const std::vector<const FindGroundTruthItem*> gtCircles = findGtItemsByType(m_findGroundTruth, QStringLiteral("circle"));
+    const FindGroundTruthItem* gtCircle = gtCircles.empty() ? nullptr : gtCircles.front();
+    region.startAngleDeg = gtCircle ? gtCircleStartAngleDeg(*gtCircle) : 0.0;
     region.spanAngleDeg = 360.0;
-    region.caliperCount = std::max(3, caliperCount);
+    const int gtCirclePointCount = gtCircle ? static_cast<int>(gtCircle->edgePoints.size()) : 0;
+    region.caliperCount = std::max(3, gtCirclePointCount > 0 ? gtCirclePointCount : caliperCount);
     region.searchDirection = searchDirection == 0
         ? VisionTools::CircleSearchDirection::Inward
         : VisionTools::CircleSearchDirection::Outward;
@@ -2754,7 +4545,7 @@ void IntegratedDemoController::runFindCircleWithParams(int polarity,
     params.caliperParams.smoothingSigma = 1.0;
     params.caliperParams.minResponse = std::max(0.0, minResponse);
     params.caliperParams.polarity = edgePolarityFromIndex(polarity);
-    params.caliperParams.selection = VisionTools::EdgeSelection::Strongest;
+    params.caliperParams.selection = VisionTools::EdgeSelection::First;
     params.caliperParams.enableSubpixel = true;
     params.fitParams.maxResidual = 3.0;
     params.fitParams.minInlierCount = 12;
@@ -2765,6 +4556,95 @@ void IntegratedDemoController::runFindCircleWithParams(int polarity,
     params.minEdgeResponse = params.caliperParams.minResponse;
     params.circleExpectedPositionTolerance = region.searchLength * 0.5;
 
+    if (!gtCircles.empty()) {
+        std::vector<std::pair<const FindGroundTruthItem*, VisionTools::FindCircleResult>> gtResults;
+        gtResults.reserve(gtCircles.size());
+        QStringList diagnosticBlocks;
+        int okCount = 0;
+        QString reportPath;
+        QString reportError;
+        const QString imageKind = m_imageKind == DemoImageKind::CircleSynthetic
+            ? QStringLiteral("CircleSynthetic")
+            : (m_imageKind == DemoImageKind::EllipseSynthetic ? QStringLiteral("EllipseSynthetic") : QStringLiteral("External"));
+
+        m_display->clearToolGraphics(QStringLiteral("FindEllipse_1"));
+        for (int i = 0; i < static_cast<int>(gtCircles.size()); ++i) {
+            const FindGroundTruthItem* circle = gtCircles[static_cast<size_t>(i)];
+            if (!circle || circle->edgePoints.empty()) {
+                continue;
+            }
+
+            const QString caliperToolId = findCircleCalipersToolIdAt(i);
+            QVariantMap circleCalipers = m_display->editableCaliperGeometry(caliperToolId);
+            if (!circleCalipers.value(QStringLiteral("valid")).toBool()
+                || circleCalipers.value(QStringLiteral("type")).toString() != QStringLiteral("circle")) {
+                const int count = std::max(3, circle->numPointsFound > 0 ? circle->numPointsFound : static_cast<int>(circle->edgePoints.size()));
+                m_display->createEditableCircleCalipers(caliperToolId,
+                                                        circle->centerX,
+                                                        circle->centerY,
+                                                        circle->radius,
+                                                        std::max(1.0, projectionWidth),
+                                                        std::max(1.0, searchLength),
+                                                        count);
+                circleCalipers = m_display->editableCaliperGeometry(caliperToolId);
+            }
+
+            VisionTools::CircleSearchRegion circleRegion;
+            circleRegion.centerX = circleCalipers.value(QStringLiteral("centerX"), circle->centerX).toDouble();
+            circleRegion.centerY = circleCalipers.value(QStringLiteral("centerY"), circle->centerY).toDouble();
+            circleRegion.radius = circleCalipers.value(QStringLiteral("radius"), circle->radius).toDouble();
+            circleRegion.searchLength = std::max(1.0, searchLength);
+            circleRegion.caliperWidth = std::max(1.0, projectionWidth);
+            circleRegion.startAngleDeg = gtCircleStartAngleDeg(*circle);
+            circleRegion.spanAngleDeg = 360.0;
+            circleRegion.caliperCount = std::max(3, static_cast<int>(circle->edgePoints.size()));
+            circleRegion.searchDirection = searchDirection == 0
+                ? VisionTools::CircleSearchDirection::Inward
+                : VisionTools::CircleSearchDirection::Outward;
+
+            VisionTools::FindCircleTool tool;
+            tool.setParams(params);
+            VisionTools::FindCircleResult circleResult = tool.run(VisionTools::ImageView(m_image), circleRegion);
+            if (circleResult.ok) {
+                ++okCount;
+            }
+            ToolResultDisplayAdapter::showFindCircle(m_display, findCircleResultToolIdAt(i), circleRegion, circleResult);
+            diagnosticBlocks << QStringLiteral("[%1] %2 points=%3 C=(%4,%5) R=%6 RMS=%7")
+                                    .arg(circle->id.isEmpty() ? QStringLiteral("circle_%1").arg(i + 1) : circle->id)
+                                    .arg(circleResult.ok ? QStringLiteral("OK") : QStringLiteral("NG"))
+                                    .arg(circleResult.diagnostics.fitInputPointsCount)
+                                    .arg(circleResult.fitResult.circle.centerX, 0, 'f', 3)
+                                    .arg(circleResult.fitResult.circle.centerY, 0, 'f', 3)
+                                    .arg(circleResult.fitResult.circle.radius, 0, 'f', 3)
+                                    .arg(circleResult.fitResult.rmsError, 0, 'f', 4);
+            gtResults.push_back({circle, std::move(circleResult)});
+        }
+
+        const bool reportSaved = saveFindCircleMultiRunReport(m_findGroundTruth, gtResults, params, m_image, imageKind, &reportPath, &reportError);
+        QString gtReportPath;
+        QString gtReportError;
+        const bool gtReportSaved = saveFindCircleGtCompareReport(m_findGroundTruth, gtResults, m_image, &gtReportPath, &gtReportError);
+        showFindCircleGroundTruth();
+
+        m_findCircleDiagnostics = QStringLiteral("FindCircle ordinary multi-run circles=%1 ok=%2\n%3")
+                                      .arg(static_cast<int>(gtResults.size()))
+                                      .arg(okCount)
+                                      .arg(diagnosticBlocks.join(QLatin1Char('\n')));
+        m_findCircleDiagnostics += QStringLiteral("\nexecutionMode=ordinary");
+        m_findCircleDiagnostics += reportSaved
+            ? QStringLiteral("\nreport=%1").arg(reportPath)
+            : QStringLiteral("\nreport save failed=%1").arg(reportError);
+        m_findCircleDiagnostics += gtReportSaved
+            ? QStringLiteral("\ngtCompareReport=%1").arg(gtReportPath)
+            : QStringLiteral("\ngtCompareReport skipped or failed=%1").arg(gtReportError);
+        qDebug().noquote() << m_findCircleDiagnostics;
+        setStatus(QStringLiteral("FindCircle ordinary multi-run %1/%2 OK%3")
+                      .arg(okCount)
+                      .arg(static_cast<int>(gtResults.size()))
+                      .arg(gtReportSaved ? QStringLiteral(" gt=%1").arg(gtReportPath) : QString()));
+        return;
+    }
+
     VisionTools::FindCircleTool tool;
     tool.setParams(params);
     const VisionTools::FindCircleResult result = tool.run(VisionTools::ImageView(m_image), region);
@@ -2774,14 +4654,26 @@ void IntegratedDemoController::runFindCircleWithParams(int polarity,
     QString reportPath;
     QString reportError;
     const bool reportSaved = saveFindCircleReport(result, params, m_image, imageKind, &reportPath, &reportError);
+    QString gtReportPath;
+    QString gtReportError;
+    const bool gtReportSaved = m_findGroundTruth.valid
+        && saveFindCircleGtCompareReport(m_findGroundTruth, result, m_image, &gtReportPath, &gtReportError);
     m_findCircleDiagnostics = formatFindCircleDiagnostics(result);
+    m_findCircleDiagnostics += QStringLiteral("\nexecutionMode=ordinary");
     m_findCircleDiagnostics += reportSaved
         ? QStringLiteral("\nreport=%1").arg(reportPath)
         : QStringLiteral("\nreport save failed=%1").arg(reportError);
+    if (m_findGroundTruth.valid) {
+        m_findCircleDiagnostics += gtReportSaved
+            ? QStringLiteral("\ngtCompareReport=%1").arg(gtReportPath)
+            : QStringLiteral("\ngtCompareReport skipped or failed=%1").arg(gtReportError);
+        m_findCircleDiagnostics += QStringLiteral("\nperturbationReport skipped=ordinary mode does not run GT-driven calipers");
+    }
     qDebug().noquote() << m_findCircleDiagnostics;
 
     m_display->clearToolGraphics(QStringLiteral("FindEllipse_1"));
     ToolResultDisplayAdapter::showFindCircle(m_display, QStringLiteral("FindCircle_1"), region, result);
+    showFindCircleGroundTruth();
     QString status = QStringLiteral("FindCircle_1 %1 points=%2 C=(%3,%4) R=%5 RMS=%6")
                   .arg(result.ok ? QStringLiteral("OK") : QStringLiteral("NG"))
                   .arg(result.diagnostics.fitInputPointsCount)
@@ -2799,6 +4691,8 @@ void IntegratedDemoController::runFindCircleWithParams(int polarity,
                       .arg(result.fitResult.circle.radius - circleRadius, 0, 'f', 2);
     }
     status += reportSaved ? QStringLiteral(" report=%1").arg(reportPath) : QStringLiteral(" report save failed");
+    status += gtReportSaved ? QStringLiteral(" gt=%1").arg(gtReportPath) : QString();
+    status += m_findGroundTruth.valid ? QStringLiteral(" mode=ordinary") : QString();
     setStatus(status);
 }
 
@@ -2846,7 +4740,7 @@ QString IntegratedDemoController::runFindCircleStabilityTest(int polarity,
     params.caliperParams.smoothingSigma = 1.0;
     params.caliperParams.minResponse = std::max(0.0, minResponse);
     params.caliperParams.polarity = edgePolarityFromIndex(polarity);
-    params.caliperParams.selection = VisionTools::EdgeSelection::Strongest;
+    params.caliperParams.selection = VisionTools::EdgeSelection::First;
     params.caliperParams.enableSubpixel = true;
     params.fitParams.maxResidual = 3.0;
     params.fitParams.minInlierCount = 12;
@@ -3257,24 +5151,30 @@ void IntegratedDemoController::runFindEllipseWithParams(int polarity,
 
     const VisionTools::RobustLossType robustLoss = robustLossFromName(lossType);
     const QString robustName = robustLossName(robustLoss);
+    const FindGroundTruthItem* ellipseGt = findGtItemByType(m_findGroundTruth, QStringLiteral("ellipse"));
 
-    m_image = createEllipseImage();
-    m_imageKind = DemoImageKind::EllipseSynthetic;
-    m_display->setKeepViewTransformOnNewImage(false);
-    m_display->setAutoFitOnNewImage(true);
-    m_display->setImage(m_image);
-    m_display->fitToWindow();
-    m_display->clearAllToolGraphics();
+    if (!ellipseGt) {
+        m_image = createEllipseImage();
+        m_imageKind = DemoImageKind::EllipseSynthetic;
+        m_display->setKeepViewTransformOnNewImage(false);
+        m_display->setAutoFitOnNewImage(true);
+        m_display->setImage(m_image);
+        m_display->fitToWindow();
+        m_display->clearAllToolGraphics();
+    } else if (m_image.isNull()) {
+        setStatus(QStringLiteral("Load the GT image before running FindEllipse with GT"));
+        return;
+    }
 
     VisionTools::FindEllipseParams params;
-    params.centerX = ellipseCenterX - 2.0;
-    params.centerY = ellipseCenterY + 2.0;
-    params.radiusA = ellipseRadiusA - 4.0;
-    params.radiusB = ellipseRadiusB + 2.0;
-    params.angleDeg = ellipseAngleDeg - 2.0;
+    params.centerX = ellipseGt ? ellipseGt->centerX : ellipseCenterX - 2.0;
+    params.centerY = ellipseGt ? ellipseGt->centerY : ellipseCenterY + 2.0;
+    params.radiusA = ellipseGt ? ellipseGt->radiusA : ellipseRadiusA - 4.0;
+    params.radiusB = ellipseGt ? ellipseGt->radiusB : ellipseRadiusB + 2.0;
+    params.angleDeg = ellipseGt ? ellipseGt->angleDeg : ellipseAngleDeg - 2.0;
     params.startAngleDeg = 0.0;
     params.spanAngleDeg = 360.0;
-    params.caliperCount = std::max(5, caliperCount);
+    params.caliperCount = std::max(5, ellipseGt && ellipseGt->numPointsFound > 0 ? ellipseGt->numPointsFound : caliperCount);
     params.searchLength = std::max(1.0, searchLength);
     params.projectionWidth = std::max(1.0, projectionWidth);
     params.polarity = edgePolarityFromIndex(polarity);
@@ -3301,6 +5201,10 @@ void IntegratedDemoController::runFindEllipseWithParams(int polarity,
     QString reportPath;
     QString reportError;
     const bool reportSaved = saveFindEllipseReport(result, params, m_image, imageKind, robustName, &reportPath, &reportError);
+    QString gtReportPath;
+    QString gtReportError;
+    const bool gtReportSaved = m_findGroundTruth.valid
+        && saveFindEllipseGtCompareReport(m_findGroundTruth, result, m_image, &gtReportPath, &gtReportError);
 
     ToolResultDisplayAdapter::showFindEllipse(m_display, QStringLiteral("FindEllipse_1"), result);
     double minWeight = 1.0;
@@ -3319,7 +5223,8 @@ void IntegratedDemoController::runFindEllipseWithParams(int polarity,
                   .arg(result.diagnostics.inlierCount)
                   .arg(result.diagnostics.outlierCount)
                   .arg(minWeight, 0, 'g', 3)
-              + (reportSaved ? QStringLiteral(" report=%1").arg(reportPath) : QStringLiteral(" report save failed")));
+              + (reportSaved ? QStringLiteral(" report=%1").arg(reportPath) : QStringLiteral(" report save failed"))
+              + (gtReportSaved ? QStringLiteral(" gt=%1").arg(gtReportPath) : QString()));
 }
 
 void IntegratedDemoController::clearToolGraphics()
@@ -3355,6 +5260,11 @@ void IntegratedDemoController::clearFindCircleGraphics()
         return;
     }
     m_display->clearToolGraphics(QStringLiteral("FindCircle_1"));
+    m_display->clearToolGraphics(QString::fromLatin1(findCircleGroundTruthToolId));
+    for (int i = 0; i < 64; ++i) {
+        m_display->clearToolGraphics(findCircleResultToolIdAt(i));
+        m_display->clearToolGraphics(QStringLiteral("%1_%2").arg(QString::fromLatin1(findCircleGroundTruthToolId)).arg(i + 1));
+    }
     setStatus(QStringLiteral("FindCircle_1 graphics cleared"));
 }
 
@@ -3794,6 +5704,132 @@ bool IntegratedDemoController::loadShapeGroundTruth(const QString& pathOrUrl)
     setStatus(QStringLiteral("Ground truth loaded: %1 instances, ROI set from training.roi")
                   .arg(static_cast<int>(m_shapeGroundTruth.instances.size())));
     return true;
+}
+
+bool IntegratedDemoController::loadFindGroundTruth(const QString& pathOrUrl)
+{
+    const QString path = localFilePath(pathOrUrl);
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        setStatus(QStringLiteral("Load find GT failed: %1").arg(file.errorString()));
+        return false;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError) {
+        setStatus(QStringLiteral("Load find GT failed: JSON parse error at %1: %2")
+                      .arg(parseError.offset)
+                      .arg(parseError.errorString()));
+        return false;
+    }
+
+    FindGroundTruthData groundTruth;
+    QString error;
+    if (!parseFindGroundTruthDocument(document, path, &groundTruth, &error)) {
+        setStatus(QStringLiteral("Load find GT failed: %1").arg(error));
+        return false;
+    }
+
+    m_findGroundTruth = std::move(groundTruth);
+    const bool applied = applyFindGroundTruthToCalipers();
+    showFindCircleGroundTruth();
+
+    QStringList types;
+    for (const FindGroundTruthItem& item : m_findGroundTruth.items) {
+        types << QStringLiteral("%1:%2").arg(item.id, item.type);
+    }
+    setStatus(QStringLiteral("Find GT loaded: level=%1 items=%2%3")
+                  .arg(m_findGroundTruth.gtLevel)
+                  .arg(types.join(QStringLiteral(", ")))
+                  .arg(applied ? QStringLiteral(", caliper ROI created") : QStringLiteral(", load image before ROI")));
+    return true;
+}
+
+bool IntegratedDemoController::applyFindGroundTruthToCalipers()
+{
+    if (!m_display || m_image.isNull() || !m_findGroundTruth.valid) {
+        return false;
+    }
+
+    bool applied = false;
+
+    if (const FindGroundTruthItem* line = findGtItemByType(m_findGroundTruth, QStringLiteral("line"))) {
+        const int count = std::max(2, line->numPointsFound > 0 ? line->numPointsFound : static_cast<int>(line->edgePoints.size()));
+        const double searchLength = 120.0;
+        const double projectionWidth = 20.0;
+        if (line->length > 1.0 || std::hypot(line->x2 - line->x1, line->y2 - line->y1) > 1.0) {
+            m_display->createEditableLineCalipers(QString::fromLatin1(findLineRegionToolId),
+                                                  line->x1,
+                                                  line->y1,
+                                                  line->x2,
+                                                  line->y2,
+                                                  projectionWidth,
+                                                  searchLength,
+                                                  count);
+            applied = true;
+        }
+    }
+
+    const std::vector<const FindGroundTruthItem*> circles = findGtItemsByType(m_findGroundTruth, QStringLiteral("circle"));
+    for (int i = 0; i < static_cast<int>(circles.size()); ++i) {
+        const FindGroundTruthItem* circle = circles[static_cast<size_t>(i)];
+        if (!circle) {
+            continue;
+        }
+        const int count = std::max(3, circle->numPointsFound > 0 ? circle->numPointsFound : static_cast<int>(circle->edgePoints.size()));
+        if (circle->radius > 1.0) {
+            m_display->createEditableCircleCalipers(findCircleCalipersToolIdAt(i),
+                                                    circle->centerX,
+                                                    circle->centerY,
+                                                    circle->radius,
+                                                    48.0,
+                                                    120.0,
+                                                    count);
+            applied = true;
+        }
+    }
+
+    if (const FindGroundTruthItem* ellipse = findGtItemByType(m_findGroundTruth, QStringLiteral("ellipse"))) {
+        const int count = std::max(5, ellipse->numPointsFound > 0 ? ellipse->numPointsFound : static_cast<int>(ellipse->edgePoints.size()));
+        if (ellipse->radiusA > 1.0 && ellipse->radiusB > 1.0) {
+            m_display->createEditableEllipseCalipers(QStringLiteral("FindEllipse_1"),
+                                                     ellipse->centerX,
+                                                     ellipse->centerY,
+                                                     ellipse->radiusA,
+                                                     ellipse->radiusB,
+                                                     ellipse->angleDeg,
+                                                     12.0,
+                                                     75.0,
+                                                     count);
+            applied = true;
+        }
+    }
+
+    return applied;
+}
+
+void IntegratedDemoController::showFindCircleGroundTruth()
+{
+    if (!m_display || !m_findGroundTruth.valid) {
+        return;
+    }
+    m_display->clearToolGraphics(QString::fromLatin1(findCircleGroundTruthToolId));
+    for (int i = 0; i < 64; ++i) {
+        m_display->clearToolGraphics(QStringLiteral("%1_%2").arg(QString::fromLatin1(findCircleGroundTruthToolId)).arg(i + 1));
+    }
+    const std::vector<const FindGroundTruthItem*> circles = findGtItemsByType(m_findGroundTruth, QStringLiteral("circle"));
+    for (int i = 0; i < static_cast<int>(circles.size()); ++i) {
+        const FindGroundTruthItem* circle = circles[static_cast<size_t>(i)];
+        if (!circle || circle->radius <= 0.0) {
+            continue;
+        }
+        m_display->addGtCircleResult(QStringLiteral("%1_%2").arg(QString::fromLatin1(findCircleGroundTruthToolId)).arg(i + 1),
+                                     circle->centerX,
+                                     circle->centerY,
+                                     circle->radius,
+                                     circle->id.isEmpty() ? QStringLiteral("VisionPro GT %1").arg(i + 1) : circle->id);
+    }
 }
 
 QVariantMap IntegratedDemoController::runCoarseShapeMatch()

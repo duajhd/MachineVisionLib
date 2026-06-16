@@ -27,7 +27,9 @@ private:
 
     std::vector<double> computeGradient(const std::vector<double>& profile) const;
 
-    std::vector<EdgePoint> detectCandidates(const std::vector<double>& gradient,
+    std::vector<EdgePoint> detectCandidates(const std::vector<double>& rawProfile,
+                                            const std::vector<double>& smoothedProfile,
+                                            const std::vector<double>& gradient,
                                             const CaliperRegion& region) const;
 
     std::vector<EdgePoint> selectEdges(const std::vector<EdgePoint>& candidates, bool* selectedByFallback = nullptr) const;

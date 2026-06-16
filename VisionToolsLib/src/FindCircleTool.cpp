@@ -85,6 +85,9 @@ bool sameEdgePoint(const EdgePoint& a, const EdgePoint& b)
 
 double normalizedAngleDeg(double angleDeg)
 {
+    if (!std::isfinite(angleDeg)) {
+        return 0.0;
+    }
     while (angleDeg < 0.0) {
         angleDeg += 360.0;
     }
@@ -92,6 +95,21 @@ double normalizedAngleDeg(double angleDeg)
         angleDeg -= 360.0;
     }
     return angleDeg;
+}
+
+bool isValidCircleForGeometryRefinement(const CircleSearchRegion& originalRegion, const CircleModel& circle)
+{
+    if (!std::isfinite(circle.centerX) || !std::isfinite(circle.centerY) || !std::isfinite(circle.radius)
+        || circle.radius <= 0.0) {
+        return false;
+    }
+
+    const double scale = std::max(1.0, originalRegion.searchLength);
+    const double centerShiftX = circle.centerX - originalRegion.centerX;
+    const double centerShiftY = circle.centerY - originalRegion.centerY;
+    const double centerShift = std::sqrt(centerShiftX * centerShiftX + centerShiftY * centerShiftY);
+    const double radiusShift = std::abs(circle.radius - originalRegion.radius);
+    return centerShift <= scale && radiusShift <= scale;
 }
 
 double expectedPosition1DForCaliper(const CircleSearchRegion& region, const CaliperRegion& caliper)
@@ -247,128 +265,173 @@ FindCircleResult FindCircleTool::run(const ImageView& image, const CircleSearchR
         return result;
     }
 
-    result.calipers = generateCalipers(region);
-    result.diagnostics.caliperCount = static_cast<int>(result.calipers.size());
-    result.candidateEdgePoints.reserve(result.calipers.size());
-    result.edgePoints.reserve(result.calipers.size());
-    result.rejectedEdgePoints.reserve(result.calipers.size());
+    auto runCaliperPass = [&](const CircleSearchRegion& passRegion) {
+        FindCircleResult passResult;
+        passResult.searchRegion = passRegion;
+        passResult.calipers = generateCalipers(passRegion);
+        passResult.diagnostics.caliperCount = static_cast<int>(passResult.calipers.size());
+        passResult.candidateEdgePoints.reserve(passResult.calipers.size());
+        passResult.edgePoints.reserve(passResult.calipers.size());
+        passResult.rejectedEdgePoints.reserve(passResult.calipers.size());
 
-    CaliperParams caliperParams = m_params.caliperParams;
-    caliperParams.selection = EdgeSelection::NearestToExpected;
-    caliperParams.allowFallbackSelection = false;
-    const double expectedTolerance = m_params.circleExpectedPositionTolerance > 0.0
-        ? m_params.circleExpectedPositionTolerance
-        : std::max(caliperParams.maxPositionDeviation, region.searchLength * 0.5);
-    caliperParams.maxPositionDeviation = std::max(0.0, expectedTolerance);
+        CaliperParams caliperParams = m_params.caliperParams;
+        caliperParams.selection = EdgeSelection::NearestToExpected;
+        caliperParams.allowFallbackSelection = false;
+        const double expectedTolerance = m_params.circleExpectedPositionTolerance > 0.0
+            ? m_params.circleExpectedPositionTolerance
+            : std::max(caliperParams.maxPositionDeviation, passRegion.searchLength * 0.5);
+        caliperParams.maxPositionDeviation = std::max(0.0, expectedTolerance);
 
-    CaliperTool caliperTool;
+        CaliperTool caliperTool;
+        for (size_t i = 0; i < passResult.calipers.size(); ++i) {
+            const CaliperRegion& caliper = passResult.calipers[i];
+            caliperParams.expectedPosition1D = expectedPosition1DForCaliper(passRegion, caliper);
+            caliperTool.setParams(caliperParams);
 
-    for (size_t i = 0; i < result.calipers.size(); ++i) {
-        const CaliperRegion& caliper = result.calipers[i];
-        caliperParams.expectedPosition1D = expectedPosition1DForCaliper(region, caliper);
-        caliperTool.setParams(caliperParams);
+            CaliperResult caliperResult = caliperTool.run(image, caliper);
+            FindCircleCaliperDiagnostic diagnostic;
+            diagnostic.index = static_cast<int>(i);
+            diagnostic.centerX = caliper.centerX;
+            diagnostic.centerY = caliper.centerY;
+            diagnostic.searchDirectionAngleDeg = caliper.angleDeg;
+            diagnostic.expectedPosition1D = caliperParams.expectedPosition1D;
+            diagnostic.maxPositionDeviation = caliperParams.maxPositionDeviation;
+            diagnostic.selectedByFallback = caliperResult.selectedByFallback;
 
-        CaliperResult caliperResult = caliperTool.run(image, caliper);
-        FindCircleCaliperDiagnostic diagnostic;
-        diagnostic.index = static_cast<int>(i);
-        diagnostic.centerX = caliper.centerX;
-        diagnostic.centerY = caliper.centerY;
-        diagnostic.searchDirectionAngleDeg = caliper.angleDeg;
-        diagnostic.expectedPosition1D = caliperParams.expectedPosition1D;
-        diagnostic.maxPositionDeviation = caliperParams.maxPositionDeviation;
-        diagnostic.selectedByFallback = caliperResult.selectedByFallback;
-
-        for (const EdgePoint& candidate : caliperResult.candidates) {
-            if (candidate.valid) {
-                result.candidateEdgePoints.push_back(candidate);
-            }
-        }
-
-        if (caliperResult.ok && !caliperResult.selectedEdges.empty()) {
-            const EdgePoint edge = caliperResult.selectedEdges.front();
-            diagnostic.hasSelectedEdge = edge.valid;
-            diagnostic.selectedX = edge.x;
-            diagnostic.selectedY = edge.y;
-            diagnostic.response = edge.response;
-            diagnostic.position1D = edge.position1D;
-            ++result.diagnostics.caliperHitCount;
-            ++result.diagnostics.selectedEdgeCount;
-
-            const bool withinExpected = std::abs(edge.position1D - caliperParams.expectedPosition1D)
-                <= caliperParams.maxPositionDeviation;
-            diagnostic.withinExpected = withinExpected;
-            if (withinExpected) {
-                ++result.diagnostics.withinExpectedCount;
-            }
-
-            if (!edge.valid) {
-                diagnostic.rejectedReason = QStringLiteral("selected edge is invalid");
-            } else if (!withinExpected) {
-                ++result.diagnostics.rejectedByExpectedWindowCount;
-                diagnostic.rejectedReason = QStringLiteral("outside expected position window");
-            } else if (caliperResult.selectedByFallback && !m_params.caliperParams.allowFallbackSelection) {
-                diagnostic.rejectedReason = QStringLiteral("selected by fallback while fallback selection is disabled");
-            } else if (std::abs(edge.response) < m_params.minEdgeResponse) {
-                diagnostic.rejectedReason = QStringLiteral("response below minEdgeResponse");
-            } else {
-                diagnostic.acceptedForFit = true;
-                result.edgePoints.push_back(edge);
-            }
-
-            if (edge.valid && !diagnostic.acceptedForFit) {
-                result.rejectedEdgePoints.push_back(edge);
-            }
-        } else {
-            diagnostic.rejectedReason = caliperResult.message.isEmpty()
-                ? QStringLiteral("no selected edge")
-                : caliperResult.message;
             for (const EdgePoint& candidate : caliperResult.candidates) {
                 if (candidate.valid) {
-                    result.rejectedEdgePoints.push_back(candidate);
+                    passResult.candidateEdgePoints.push_back(candidate);
                 }
             }
-        }
-        CaliperResult storedCaliperResult;
-        storedCaliperResult.ok = caliperResult.ok;
-        storedCaliperResult.candidates = caliperResult.candidates;
-        storedCaliperResult.selectedEdges = caliperResult.selectedEdges;
-        storedCaliperResult.selectedByFallback = caliperResult.selectedByFallback;
-        result.caliperResults.push_back(std::move(storedCaliperResult));
-    }
 
-    result.diagnostics.fitInputPointsCount = static_cast<int>(result.edgePoints.size());
-    result.diagnostics.initialFitPointCount = result.diagnostics.fitInputPointsCount;
-    if (result.edgePoints.size() < 3) {
-        result.message = QStringLiteral("Not enough accepted edge points for circle fitting. fitInputPointsCount=%1")
-                             .arg(static_cast<int>(result.edgePoints.size()));
-        result.diagnostics.ok = false;
-        return result;
+            if (caliperResult.ok && !caliperResult.selectedEdges.empty()) {
+                const EdgePoint edge = caliperResult.selectedEdges.front();
+                diagnostic.hasSelectedEdge = edge.valid;
+                diagnostic.selectedX = edge.x;
+                diagnostic.selectedY = edge.y;
+                diagnostic.response = edge.response;
+                diagnostic.position1D = edge.position1D;
+                ++passResult.diagnostics.caliperHitCount;
+                ++passResult.diagnostics.selectedEdgeCount;
+
+                const bool withinExpected = std::abs(edge.position1D - caliperParams.expectedPosition1D)
+                    <= caliperParams.maxPositionDeviation;
+                diagnostic.withinExpected = withinExpected;
+                if (withinExpected) {
+                    ++passResult.diagnostics.withinExpectedCount;
+                }
+
+                if (!edge.valid) {
+                    diagnostic.rejectedReason = QStringLiteral("selected edge is invalid");
+                } else if (!withinExpected) {
+                    ++passResult.diagnostics.rejectedByExpectedWindowCount;
+                    diagnostic.rejectedReason = QStringLiteral("outside expected position window");
+                } else if (caliperResult.selectedByFallback && !m_params.caliperParams.allowFallbackSelection) {
+                    diagnostic.rejectedReason = QStringLiteral("selected by fallback while fallback selection is disabled");
+                } else if (std::abs(edge.response) < m_params.minEdgeResponse) {
+                    diagnostic.rejectedReason = QStringLiteral("response below minEdgeResponse");
+                } else {
+                    diagnostic.acceptedForFit = true;
+                    passResult.edgePoints.push_back(edge);
+                }
+
+                if (edge.valid && !diagnostic.acceptedForFit) {
+                    passResult.rejectedEdgePoints.push_back(edge);
+                }
+            } else {
+                diagnostic.rejectedReason = caliperResult.message.isEmpty()
+                    ? QStringLiteral("no selected edge")
+                    : caliperResult.message;
+                for (const EdgePoint& candidate : caliperResult.candidates) {
+                    if (candidate.valid) {
+                        passResult.rejectedEdgePoints.push_back(candidate);
+                    }
+                }
+            }
+
+            CaliperResult storedCaliperResult;
+            storedCaliperResult.ok = caliperResult.ok;
+            storedCaliperResult.profile = caliperResult.profile;
+            storedCaliperResult.smoothedProfile = caliperResult.smoothedProfile;
+            storedCaliperResult.gradient = caliperResult.gradient;
+            storedCaliperResult.candidates = caliperResult.candidates;
+            storedCaliperResult.selectedEdges = caliperResult.selectedEdges;
+            storedCaliperResult.selectedByFallback = caliperResult.selectedByFallback;
+            storedCaliperResult.message = caliperResult.message;
+            passResult.caliperResults.push_back(std::move(storedCaliperResult));
+        }
+        passResult.diagnostics.fitInputPointsCount = static_cast<int>(passResult.edgePoints.size());
+        return passResult;
+    };
+
+    FindCircleResult initialPass = runCaliperPass(region);
+    initialPass.searchRegion = region;
+    initialPass.diagnostics.initialFitPointCount = initialPass.diagnostics.fitInputPointsCount;
+    if (initialPass.edgePoints.size() < 3) {
+        initialPass.message = QStringLiteral("Not enough accepted edge points for circle fitting. fitInputPointsCount=%1")
+                                  .arg(static_cast<int>(initialPass.edgePoints.size()));
+        initialPass.diagnostics.ok = false;
+        return initialPass;
     }
 
     CircleFitter fitter;
     fitter.setParams(m_params.fitParams);
-    const CircleFitResult fitResult = fitter.fit(result.edgePoints);
-    result.fitResult.ok = fitResult.ok;
-    result.fitResult.circle = fitResult.circle;
-    result.fitResult.inputPoints = fitResult.inputPoints;
-    result.fitResult.inlierPoints = fitResult.inlierPoints;
-    result.fitResult.outlierPoints = fitResult.outlierPoints;
-    result.fitResult.rmsError = fitResult.rmsError;
-    result.fitResult.maxError = fitResult.maxError;
-    result.fitResult.score = fitResult.score;
-    result.inputPoints = fitResult.inputPoints;
-    result.inlierPoints = fitResult.inlierPoints;
-    result.outlierPoints = fitResult.outlierPoints;
-    result.rmsError = fitResult.rmsError;
-    result.maxError = fitResult.maxError;
-    result.score = fitResult.score;
-    result.ok = fitResult.ok;
-    result.message = fitResult.message;
-    result.diagnostics.inlierCount = static_cast<int>(result.inlierPoints.size());
-    result.diagnostics.outlierCount = static_cast<int>(result.outlierPoints.size());
-    result.diagnostics.finalFitPointCount = result.diagnostics.inlierCount;
-    result.diagnostics.ok = result.ok;
-    return result;
+    const CircleFitResult initialFitResult = fitter.fit(initialPass.edgePoints);
+    initialPass.initialFitResult = initialFitResult;
+    if (!initialFitResult.ok || !isValidCircleForGeometryRefinement(region, initialFitResult.circle)) {
+        initialPass.fitResult = initialFitResult;
+        initialPass.inputPoints = initialFitResult.inputPoints;
+        initialPass.inlierPoints = initialFitResult.inlierPoints;
+        initialPass.outlierPoints = initialFitResult.outlierPoints;
+        initialPass.rmsError = initialFitResult.rmsError;
+        initialPass.maxError = initialFitResult.maxError;
+        initialPass.score = initialFitResult.score;
+        initialPass.ok = initialFitResult.ok;
+        initialPass.message = initialFitResult.message;
+        initialPass.diagnostics.inlierCount = static_cast<int>(initialPass.inlierPoints.size());
+        initialPass.diagnostics.outlierCount = static_cast<int>(initialPass.outlierPoints.size());
+        initialPass.diagnostics.finalFitPointCount = initialPass.diagnostics.inlierCount;
+        initialPass.diagnostics.ok = initialPass.ok;
+        return initialPass;
+    }
+
+    CircleSearchRegion refinedRegion = region;
+    refinedRegion.centerX = initialFitResult.circle.centerX;
+    refinedRegion.centerY = initialFitResult.circle.centerY;
+    refinedRegion.radius = initialFitResult.circle.radius;
+    FindCircleResult finalResult = runCaliperPass(refinedRegion);
+    finalResult.searchRegion = region;
+    finalResult.initialFitResult = initialFitResult;
+    finalResult.diagnostics.initialFitPointCount = static_cast<int>(initialPass.edgePoints.size());
+    finalResult.diagnostics.geometryRefinementUsed = true;
+
+    if (finalResult.edgePoints.size() < 3) {
+        finalResult.message = QStringLiteral("Not enough accepted edge points after geometry refinement. fitInputPointsCount=%1")
+                                  .arg(static_cast<int>(finalResult.edgePoints.size()));
+        finalResult.diagnostics.ok = false;
+        return finalResult;
+    }
+
+    CircleFitResult fitResult = fitter.fit(finalResult.edgePoints);
+    finalResult.fitResult.ok = fitResult.ok;
+    finalResult.fitResult.circle = fitResult.circle;
+    finalResult.fitResult.rmsError = fitResult.rmsError;
+    finalResult.fitResult.maxError = fitResult.maxError;
+    finalResult.fitResult.score = fitResult.score;
+    finalResult.fitResult.message = fitResult.ok ? QStringLiteral("OK") : QStringLiteral("Circle fit failed");
+    finalResult.inputPoints = std::move(fitResult.inputPoints);
+    finalResult.inlierPoints = std::move(fitResult.inlierPoints);
+    finalResult.outlierPoints = std::move(fitResult.outlierPoints);
+    finalResult.rmsError = finalResult.fitResult.rmsError;
+    finalResult.maxError = finalResult.fitResult.maxError;
+    finalResult.score = finalResult.fitResult.score;
+    finalResult.ok = finalResult.fitResult.ok;
+    finalResult.message = finalResult.fitResult.message;
+    finalResult.diagnostics.inlierCount = static_cast<int>(finalResult.inlierPoints.size());
+    finalResult.diagnostics.outlierCount = static_cast<int>(finalResult.outlierPoints.size());
+    finalResult.diagnostics.finalFitPointCount = finalResult.diagnostics.inlierCount;
+    finalResult.diagnostics.ok = finalResult.ok;
+    return finalResult;
 }
 
 std::vector<CaliperRegion> FindCircleTool::generateCalipers(const CircleSearchRegion& region) const

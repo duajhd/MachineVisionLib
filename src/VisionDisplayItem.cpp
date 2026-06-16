@@ -2172,6 +2172,30 @@ void VisionDisplayItem::addFittedCircleResult(const QString& toolId, double cent
     addToolGraphic(text);
 }
 
+void VisionDisplayItem::addGtCircleResult(const QString& toolId, double centerX, double centerY, double radius, const QString& label)
+{
+    constexpr bool ok = true;
+    const QColor yellow(255, 220, 40);
+    GraphicObject circle = baseToolGraphic(toolId, toolId + QStringLiteral("_gt_circle"), QStringLiteral("VisionProGT"), GraphicType::FittedCircle, yellow, ok);
+    circle.center = QPointF(centerX, centerY);
+    circle.radius = radius;
+    circle.style.lineWidth = 2.3;
+    addToolGraphic(circle, false);
+
+    GraphicObject center = baseToolGraphic(toolId, toolId + QStringLiteral("_gt_center_cross"), QStringLiteral("VisionProGT"), GraphicType::PointMarker, yellow, ok);
+    center.center = circle.center;
+    center.markerSize = 11.0;
+    addToolGraphic(center, false);
+
+    GraphicObject text = baseToolGraphic(toolId, toolId + QStringLiteral("_gt_circle_text"), QStringLiteral("VisionProGT"), GraphicType::Text, QColor(255, 245, 170), ok);
+    text.textPosition = circle.center + QPointF(radius * 0.25, radius * 0.25);
+    text.text = QStringLiteral("%1 R=%2")
+                    .arg(label.isEmpty() ? QStringLiteral("VisionPro GT") : label)
+                    .arg(radius, 0, 'f', 2);
+    text.style.fontPixelSize = 14;
+    addToolGraphic(text);
+}
+
 void VisionDisplayItem::addExpectedEllipse(const QString& toolId,
                                            double centerX,
                                            double centerY,

@@ -56,7 +56,7 @@ Window {
 
                 Button {
                     text: "Load GT"
-                    visible: enableShapeMatchUi
+                    visible: enableShapeMatchUi || enableFindToolsUi
                     onClicked: groundTruthFileDialog.open()
                 }
 
@@ -486,8 +486,8 @@ Window {
         integratedController.bindDisplay(display)
         integratedController.resetImage()
         display.resetModelRoi()
-        display.modelRoiVisible = true
-        display.modelRoiEditable = true
+        display.modelRoiVisible = enableShapeMatchUi
+        display.modelRoiEditable = enableShapeMatchUi
     }
 
     FileDialog {
@@ -501,6 +501,11 @@ Window {
         id: groundTruthFileDialog
         title: "Load ground truth"
         nameFilters: ["Ground Truth (*.json)", "All files (*)"]
-        onAccepted: integratedController.loadShapeGroundTruth(selectedFile)
+        onAccepted: {
+            if (enableFindToolsUi)
+                integratedController.loadFindGroundTruth(selectedFile)
+            else
+                integratedController.loadShapeGroundTruth(selectedFile)
+        }
     }
 }

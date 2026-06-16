@@ -24,6 +24,7 @@ CaliperParams normalizedParams(CaliperParams params)
     params.projectionCount = std::max(1, params.projectionCount);
     params.minResponse = std::max(0.0, params.minResponse);
     params.maxPositionDeviation = std::max(0.0, params.maxPositionDeviation);
+    params.postEdgeFraction = clampDouble(params.postEdgeFraction, 0.5, 0.95);
     return params;
 }
 
@@ -46,6 +47,221 @@ std::vector<EdgePoint> singleEdgeResult(const EdgePoint& edge)
     result.reserve(1);
     result.push_back(edge);
     return result;
+}
+
+bool signedProfileCrosses(double a, double b, double threshold, double sign)
+{
+    const double va = sign * (a - threshold);
+    const double vb = sign * (b - threshold);
+    return va <= 0.0 && vb >= 0.0 && std::abs(b - a) > std::numeric_limits<double>::epsilon();
+}
+
+double transitionMidpointSubIndex(const std::vector<double>& profile,
+                                  const std::vector<double>& gradient,
+                                  int peakIndex,
+                                  EdgePolarity polarity,
+                                  double fallbackSubIndex)
+{
+    const int count = static_cast<int>(profile.size());
+    if (count < 3 || peakIndex <= 0 || peakIndex + 1 >= count) {
+        return fallbackSubIndex;
+    }
+
+    double sign = 0.0;
+    switch (polarity) {
+    case EdgePolarity::DarkToLight:
+        sign = 1.0;
+        break;
+    case EdgePolarity::LightToDark:
+        sign = -1.0;
+        break;
+    case EdgePolarity::Any:
+        sign = gradient[static_cast<size_t>(peakIndex)] >= 0.0 ? 1.0 : -1.0;
+        break;
+    }
+
+    const int searchRadius = 4;
+    const int left = std::max(0, peakIndex - searchRadius);
+    const int right = std::min(count - 1, peakIndex + searchRadius);
+    double low = sign * profile[static_cast<size_t>(left)];
+    double high = sign * profile[static_cast<size_t>(right)];
+    for (int i = left; i <= right; ++i) {
+        const double value = sign * profile[static_cast<size_t>(i)];
+        low = std::min(low, value);
+        high = std::max(high, value);
+    }
+    if (high - low <= std::numeric_limits<double>::epsilon()) {
+        return fallbackSubIndex;
+    }
+
+    const double threshold = sign * ((low + high) * 0.5);
+    int bestIndex = -1;
+    double bestDistance = std::numeric_limits<double>::max();
+    for (int i = left; i < right; ++i) {
+        const double a = profile[static_cast<size_t>(i)];
+        const double b = profile[static_cast<size_t>(i + 1)];
+        if (!signedProfileCrosses(a, b, threshold, sign)) {
+            continue;
+        }
+        const double distance = std::abs((static_cast<double>(i) + 0.5) - static_cast<double>(peakIndex));
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            bestIndex = i;
+        }
+    }
+    if (bestIndex < 0) {
+        return fallbackSubIndex;
+    }
+
+    const double a = profile[static_cast<size_t>(bestIndex)];
+    const double b = profile[static_cast<size_t>(bestIndex + 1)];
+    const double fraction = clampDouble((threshold - a) / (b - a), 0.0, 1.0);
+    return static_cast<double>(bestIndex) + fraction;
+}
+
+double midpointCrossingSubIndex(const std::vector<double>& profile,
+                                const std::vector<double>& gradient,
+                                int peakIndex,
+                                EdgePolarity polarity,
+                                int radius,
+                                double fallbackSubIndex)
+{
+    const int count = static_cast<int>(profile.size());
+    if (count < 3 || peakIndex <= 0 || peakIndex + 1 >= count) {
+        return fallbackSubIndex;
+    }
+
+    double sign = 0.0;
+    switch (polarity) {
+    case EdgePolarity::DarkToLight:
+        sign = 1.0;
+        break;
+    case EdgePolarity::LightToDark:
+        sign = -1.0;
+        break;
+    case EdgePolarity::Any:
+        sign = gradient[static_cast<size_t>(peakIndex)] >= 0.0 ? 1.0 : -1.0;
+        break;
+    }
+
+    const int window = std::max(1, radius);
+    const int left = std::max(0, peakIndex - window);
+    const int right = std::min(count - 1, peakIndex + window);
+    if (left >= right) {
+        return fallbackSubIndex;
+    }
+
+    double low = sign * profile[static_cast<size_t>(left)];
+    double high = low;
+    for (int i = left; i <= right; ++i) {
+        const double value = sign * profile[static_cast<size_t>(i)];
+        low = std::min(low, value);
+        high = std::max(high, value);
+    }
+    if (high - low <= std::numeric_limits<double>::epsilon()) {
+        return fallbackSubIndex;
+    }
+
+    const double threshold = sign * ((low + high) * 0.5);
+    int bestIndex = -1;
+    double bestDistance = std::numeric_limits<double>::max();
+    for (int i = left; i < right; ++i) {
+        const double a = profile[static_cast<size_t>(i)];
+        const double b = profile[static_cast<size_t>(i + 1)];
+        if (!signedProfileCrosses(a, b, threshold, sign)) {
+            continue;
+        }
+        const double distance = std::abs((static_cast<double>(i) + 0.5) - static_cast<double>(peakIndex));
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            bestIndex = i;
+        }
+    }
+    if (bestIndex < 0) {
+        return fallbackSubIndex;
+    }
+
+    const double a = profile[static_cast<size_t>(bestIndex)];
+    const double b = profile[static_cast<size_t>(bestIndex + 1)];
+    const double fraction = clampDouble((threshold - a) / (b - a), 0.0, 1.0);
+    return static_cast<double>(bestIndex) + fraction;
+}
+
+double postEdgeSampleSubIndex(const std::vector<double>& rawProfile,
+                              const std::vector<double>& smoothedProfile,
+                              const std::vector<double>& gradient,
+                              int peakIndex,
+                              EdgePolarity polarity,
+                              double postEdgeFraction,
+                              double fallbackSubIndex)
+{
+    const int count = static_cast<int>(smoothedProfile.size());
+    if (count < 3 || peakIndex < 0 || peakIndex >= count
+        || rawProfile.size() != smoothedProfile.size()
+        || smoothedProfile.size() != gradient.size()) {
+        return fallbackSubIndex;
+    }
+
+    double signedGradient = gradient[static_cast<size_t>(peakIndex)];
+    if (polarity == EdgePolarity::DarkToLight) {
+        signedGradient = std::abs(signedGradient);
+    } else if (polarity == EdgePolarity::LightToDark) {
+        signedGradient = -std::abs(signedGradient);
+    }
+    const double sign = signedGradient >= 0.0 ? 1.0 : -1.0;
+
+    constexpr int searchRadius = 6;
+    const int left = std::max(0, peakIndex - searchRadius);
+    const int right = std::min(count - 1, peakIndex + searchRadius);
+    if (left >= right) {
+        return fallbackSubIndex;
+    }
+
+    double low = sign * smoothedProfile[static_cast<size_t>(left)];
+    double high = sign * smoothedProfile[static_cast<size_t>(left)];
+    for (int i = left; i <= right; ++i) {
+        const double value = sign * smoothedProfile[static_cast<size_t>(i)];
+        low = std::min(low, value);
+        high = std::max(high, value);
+    }
+    const double contrast = high - low;
+    if (contrast <= std::numeric_limits<double>::epsilon()) {
+        return fallbackSubIndex;
+    }
+
+    constexpr double midpointToVisionProPostEdgeOffset = 0.625;
+    const double rawMidpointR2 = midpointCrossingSubIndex(rawProfile, gradient, peakIndex, polarity, 2, std::numeric_limits<double>::quiet_NaN());
+    if (std::isfinite(rawMidpointR2)) {
+        return clampDouble(rawMidpointR2 + midpointToVisionProPostEdgeOffset, static_cast<double>(left), static_cast<double>(right));
+    }
+
+    const double threshold = low + contrast * postEdgeFraction;
+    const int searchStart = std::max(left, peakIndex - 2);
+    for (int i = searchStart; i < right; ++i) {
+        const double a = sign * rawProfile[static_cast<size_t>(i)];
+        const double b = sign * rawProfile[static_cast<size_t>(i + 1)];
+        if (a <= threshold && b >= threshold && std::abs(b - a) > std::numeric_limits<double>::epsilon()) {
+            const double fraction = clampDouble((threshold - a) / (b - a), 0.0, 1.0);
+            return static_cast<double>(i) + fraction;
+        }
+    }
+
+    const double peakResponse = std::abs(gradient[static_cast<size_t>(peakIndex)]);
+    if (peakResponse <= std::numeric_limits<double>::epsilon()) {
+        return fallbackSubIndex;
+    }
+    constexpr double gradientTailFraction = 0.25;
+    for (int i = peakIndex; i < right; ++i) {
+        const double a = std::abs(gradient[static_cast<size_t>(i)]);
+        const double b = std::abs(gradient[static_cast<size_t>(i + 1)]);
+        const double thresholdResponse = peakResponse * gradientTailFraction;
+        if (a >= thresholdResponse && b <= thresholdResponse && std::abs(a - b) > std::numeric_limits<double>::epsilon()) {
+            const double fraction = clampDouble((a - thresholdResponse) / (a - b), 0.0, 1.0);
+            return static_cast<double>(i) + fraction;
+        }
+    }
+
+    return fallbackSubIndex;
 }
 
 } // namespace
@@ -78,7 +294,7 @@ CaliperResult CaliperTool::run(const ImageView& image, const CaliperRegion& regi
     result.profile = sampleProfile(image, region, &hadInvalidSamples);
     result.smoothedProfile = smoothProfile(result.profile);
     result.gradient = computeGradient(result.smoothedProfile);
-    result.candidates = detectCandidates(result.gradient, region);
+    result.candidates = detectCandidates(result.profile, result.smoothedProfile, result.gradient, region);
     result.selectedEdges = selectEdges(result.candidates, &result.selectedByFallback);
     result.ok = !result.selectedEdges.empty();
 
@@ -199,13 +415,15 @@ std::vector<double> CaliperTool::computeGradient(const std::vector<double>& prof
     return gradient;
 }
 
-std::vector<EdgePoint> CaliperTool::detectCandidates(const std::vector<double>& gradient,
+std::vector<EdgePoint> CaliperTool::detectCandidates(const std::vector<double>& rawProfile,
+                                                     const std::vector<double>& smoothedProfile,
+                                                     const std::vector<double>& gradient,
                                                      const CaliperRegion& region) const
 {
     const CaliperParams p = normalizedParams(m_params);
     std::vector<EdgePoint> candidates;
     const int count = static_cast<int>(gradient.size());
-    if (count < 3) {
+    if (count < 3 || rawProfile.size() != gradient.size() || smoothedProfile.size() != gradient.size()) {
         return candidates;
     }
 
@@ -230,7 +448,14 @@ std::vector<EdgePoint> CaliperTool::detectCandidates(const std::vector<double>& 
             }
         }
 
-        const double subIndex = static_cast<double>(i) + delta;
+        double subIndex = static_cast<double>(i) + delta;
+        if (p.enableSubpixel) {
+            if (p.positionMode == EdgePositionMode::TransitionMidpoint) {
+                subIndex = transitionMidpointSubIndex(smoothedProfile, gradient, i, p.polarity, subIndex);
+            } else if (p.positionMode == EdgePositionMode::PostEdgeSample) {
+                subIndex = postEdgeSampleSubIndex(rawProfile, smoothedProfile, gradient, i, p.polarity, p.postEdgeFraction, subIndex);
+            }
+        }
         const double position1D = -region.length * 0.5 + subIndex * step;
 
         EdgePoint edge;

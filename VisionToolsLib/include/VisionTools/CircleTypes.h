@@ -111,6 +111,7 @@ struct VISIONTOOLS_API FindCircleDiagnosticSummary
     int inlierCount = 0;
     int outlierCount = 0;
     int finalFitPointCount = 0;
+    bool geometryRefinementUsed = false;
     bool ok = false;
 };
 
@@ -129,6 +130,7 @@ struct VISIONTOOLS_API FindCircleResult
     double rmsError = 0.0;
     double maxError = 0.0;
     double score = 0.0;
+    CircleFitResult initialFitResult;
     CircleFitResult fitResult;
     FindCircleDiagnosticSummary diagnostics;
     QString message;

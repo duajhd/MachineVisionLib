@@ -4,6 +4,7 @@
 
 #include <QImage>
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 
@@ -16,6 +17,19 @@ QImage createStepImage(int edgeX)
         uchar* row = image.scanLine(y);
         for (int x = 0; x < image.width(); ++x) {
             row[x] = x < edgeX ? 50 : 180;
+        }
+    }
+    return image;
+}
+
+QImage createRampImage(double centerX, double halfWidth)
+{
+    QImage image(160, 80, QImage::Format_Grayscale8);
+    for (int y = 0; y < image.height(); ++y) {
+        uchar* row = image.scanLine(y);
+        for (int x = 0; x < image.width(); ++x) {
+            const double t = std::clamp((static_cast<double>(x) - (centerX - halfWidth)) / (2.0 * halfWidth), 0.0, 1.0);
+            row[x] = static_cast<uchar>(std::lround(50.0 + t * 130.0));
         }
     }
     return image;
@@ -49,7 +63,14 @@ bool runExpectedSelectionCase(double projectionWidth, int projectionCount)
     const VisionTools::CaliperResult result = tool.run(VisionTools::ImageView(image), region);
     if (!result.ok || result.selectedEdges.empty()) {
         std::cerr << "Expected selection failed for width=" << projectionWidth
-                  << " projectionCount=" << projectionCount << "\n";
+                  << " projectionCount=" << projectionCount
+                  << " candidates=" << result.candidates.size()
+                  << " message=" << result.message.toStdString() << "\n";
+        for (const VisionTools::EdgePoint& candidate : result.candidates) {
+            std::cerr << "  candidate position1D=" << candidate.position1D
+                      << " subIndex=" << candidate.subIndex
+                      << " response=" << candidate.response << "\n";
+        }
         return false;
     }
 
@@ -60,6 +81,120 @@ bool runExpectedSelectionCase(double projectionWidth, int projectionCount)
               << " selectedPosition1D=" << position
               << " withinExpected=" << (withinExpected ? "true" : "false") << std::endl;
     return withinExpected && std::abs(position) <= 2.0 && !result.selectedByFallback;
+}
+
+bool runTransitionMidpointCase()
+{
+    const QImage image = createRampImage(80.0, 5.0);
+
+    VisionTools::CaliperRegion region;
+    region.centerX = 80.0;
+    region.centerY = 40.0;
+    region.length = 80.0;
+    region.width = 1.0;
+    region.angleDeg = 0.0;
+
+    VisionTools::CaliperParams params;
+    params.sampleCount = 161;
+    params.projectionCount = 1;
+    params.smoothingSigma = 1.0;
+    params.minResponse = 5.0;
+    params.polarity = VisionTools::EdgePolarity::DarkToLight;
+    params.selection = VisionTools::EdgeSelection::NearestToExpected;
+    params.positionMode = VisionTools::EdgePositionMode::TransitionMidpoint;
+    params.expectedPosition1D = 0.0;
+    params.maxPositionDeviation = 10.0;
+    params.allowFallbackSelection = false;
+    params.enableSubpixel = true;
+
+    VisionTools::CaliperTool tool;
+    tool.setParams(params);
+    const VisionTools::CaliperResult result = tool.run(VisionTools::ImageView(image), region);
+    if (!result.ok || result.selectedEdges.empty()) {
+        std::cerr << "TransitionMidpoint selection failed\n";
+        return false;
+    }
+
+    const double position = result.selectedEdges.front().position1D;
+    std::cout << "transitionMidpoint selectedPosition1D=" << position << std::endl;
+    return std::abs(position) <= 0.15 && !result.selectedByFallback;
+}
+
+bool runPostEdgeSampleCase()
+{
+    const QImage image = createStepImage(80);
+
+    VisionTools::CaliperRegion region;
+    region.centerX = 80.0;
+    region.centerY = 40.0;
+    region.length = 80.0;
+    region.width = 1.0;
+    region.angleDeg = 0.0;
+
+    VisionTools::CaliperParams params;
+    params.sampleCount = 161;
+    params.projectionCount = 1;
+    params.smoothingSigma = 1.0;
+    params.minResponse = 5.0;
+    params.polarity = VisionTools::EdgePolarity::DarkToLight;
+    params.selection = VisionTools::EdgeSelection::NearestToExpected;
+    params.positionMode = VisionTools::EdgePositionMode::PostEdgeSample;
+    params.expectedPosition1D = 0.0;
+    params.maxPositionDeviation = 10.0;
+    params.allowFallbackSelection = false;
+    params.enableSubpixel = true;
+
+    VisionTools::CaliperTool tool;
+    tool.setParams(params);
+    const VisionTools::CaliperResult result = tool.run(VisionTools::ImageView(image), region);
+    if (!result.ok || result.selectedEdges.empty()) {
+        std::cerr << "PostEdgeSample selection failed\n";
+        return false;
+    }
+
+    const double position = result.selectedEdges.front().position1D;
+    std::cout << "postEdgeSample selectedPosition1D=" << position << std::endl;
+    return std::abs(position) <= 0.35 && !result.selectedByFallback;
+}
+
+bool runPostEdgeSampleIgnoresExpectedForLocalizationCase()
+{
+    const QImage image = createStepImage(80);
+
+    VisionTools::CaliperRegion region;
+    region.centerX = 80.25;
+    region.centerY = 40.0;
+    region.length = 80.0;
+    region.width = 1.0;
+    region.angleDeg = 0.0;
+
+    VisionTools::CaliperParams params;
+    params.sampleCount = 161;
+    params.projectionCount = 1;
+    params.smoothingSigma = 1.0;
+    params.minResponse = 5.0;
+    params.polarity = VisionTools::EdgePolarity::DarkToLight;
+    params.selection = VisionTools::EdgeSelection::NearestToExpected;
+    params.positionMode = VisionTools::EdgePositionMode::PostEdgeSample;
+    params.expectedPosition1D = -5.25;
+    params.maxPositionDeviation = 10.0;
+    params.allowFallbackSelection = false;
+    params.enableSubpixel = true;
+
+    VisionTools::CaliperTool tool;
+    tool.setParams(params);
+    const VisionTools::CaliperResult result = tool.run(VisionTools::ImageView(image), region);
+    if (!result.ok || result.selectedEdges.empty()) {
+        std::cerr << "PostEdgeSample expected-independent localization failed\n";
+        return false;
+    }
+
+    const double position = result.selectedEdges.front().position1D;
+    std::cout << "postEdgeSampleExpectedIndependent selectedPosition1D=" << position
+              << " expectedPosition1D=" << params.expectedPosition1D << std::endl;
+    return std::abs(position) <= 1.0
+        && std::abs(position - params.expectedPosition1D) > 2.0
+        && !result.selectedByFallback;
 }
 
 bool runNoFallbackCase()
@@ -165,6 +300,12 @@ int main()
     ok = runExpectedSelectionCase(48.0, 9) && ok;
     std::cout << "running no fallback case" << std::endl;
     ok = runNoFallbackCase() && ok;
+    std::cout << "running transition midpoint case" << std::endl;
+    ok = runTransitionMidpointCase() && ok;
+    std::cout << "running post edge sample case" << std::endl;
+    ok = runPostEdgeSampleCase() && ok;
+    std::cout << "running post edge sample expected-independent localization case" << std::endl;
+    ok = runPostEdgeSampleIgnoresExpectedForLocalizationCase() && ok;
     std::cout << "running find circle expected window case" << std::endl;
     ok = runFindCircleExpectedWindowCase() && ok;
     return ok ? 0 : 1;

@@ -26,6 +26,13 @@ enum class EdgeSelection
     All
 };
 
+enum class EdgePositionMode
+{
+    GradientPeak,
+    TransitionMidpoint,
+    PostEdgeSample
+};
+
 struct VISIONTOOLS_API CaliperRegion
 {
     double centerX = 0.0;
@@ -44,6 +51,8 @@ struct VISIONTOOLS_API CaliperParams
     EdgePolarity polarity = EdgePolarity::Any;
     EdgeSelection selection = EdgeSelection::Strongest;
     EdgeSelection fallbackSelection = EdgeSelection::Strongest;
+    EdgePositionMode positionMode = EdgePositionMode::PostEdgeSample;
+    double postEdgeFraction = 0.76;
     double expectedPosition1D = 0.0;
     double maxPositionDeviation = 10.0;
     bool allowFallbackSelection = false;

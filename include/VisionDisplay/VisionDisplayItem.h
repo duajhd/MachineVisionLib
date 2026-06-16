@@ -163,6 +163,7 @@ public:
     Q_INVOKABLE void addRadialCaliper(const QString& toolId, const QString& id, double centerX, double centerY, double width, double height, double angleDeg, double searchDirectionAngleDeg, bool found, double edgeX, double edgeY, double score);
     Q_INVOKABLE void addRadialCalipers(const QString& toolId, const QVariantList& calipers);
     Q_INVOKABLE void addFittedCircleResult(const QString& toolId, double centerX, double centerY, double radius, double score, double rmsError, const QString& label);
+    Q_INVOKABLE void addGtCircleResult(const QString& toolId, double centerX, double centerY, double radius, const QString& label);
     Q_INVOKABLE void addExpectedEllipse(const QString& toolId, double centerX, double centerY, double radiusA, double radiusB, double angleDeg, double startAngleDeg, double spanAngleDeg);
     Q_INVOKABLE void addFittedEllipseResult(const QString& toolId, double centerX, double centerY, double radiusA, double radiusB, double angleDeg, double score, double rmsError, const QString& label);
     Q_INVOKABLE void addToolPointMarker(const QString& toolId, const QString& id, double x, double y, int red, int green, int blue, double markerSize);

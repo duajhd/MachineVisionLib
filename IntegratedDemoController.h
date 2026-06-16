@@ -57,6 +57,79 @@ struct ShapeGroundTruthData
     }
 };
 
+struct FindGroundTruthPoint
+{
+    int index = -1;
+    double x = 0.0;
+    double y = 0.0;
+    double score = 0.0;
+    double contrast = 0.0;
+    bool used = true;
+};
+
+struct FindGroundTruthItem
+{
+    QString id;
+    QString type;
+    QString toolName;
+    bool ok = true;
+
+    double x1 = 0.0;
+    double y1 = 0.0;
+    double x2 = 0.0;
+    double y2 = 0.0;
+    double midX = 0.0;
+    double midY = 0.0;
+    double angleDeg = 0.0;
+    double nx = 0.0;
+    double ny = 0.0;
+    double c = 0.0;
+    double length = 0.0;
+
+    double centerX = 0.0;
+    double centerY = 0.0;
+    double radius = 0.0;
+    double radiusA = 0.0;
+    double radiusB = 0.0;
+    double diameter = 0.0;
+    double startAngleDeg = 0.0;
+    double spanAngleDeg = 360.0;
+
+    double rmsErrorPx = 0.0;
+    int numPointsFound = 0;
+    int numPointsUsed = 0;
+    int numPointsRejected = 0;
+    std::vector<FindGroundTruthPoint> edgePoints;
+};
+
+struct FindGroundTruthData
+{
+    bool valid = false;
+    QString path;
+    QString schemaName;
+    QString schemaVersion;
+    int gtLevel = 0;
+    QString imageId;
+    QString imageFile;
+    int imageWidth = 0;
+    int imageHeight = 0;
+    std::vector<FindGroundTruthItem> items;
+
+    void clear()
+    {
+        valid = false;
+        path.clear();
+        schemaName.clear();
+        schemaVersion.clear();
+        gtLevel = 0;
+        imageId.clear();
+        imageFile.clear();
+        imageWidth = 0;
+        imageHeight = 0;
+        items.clear();
+    }
+};
+
 class IntegratedDemoController : public QObject
 {
     Q_OBJECT
@@ -151,6 +224,7 @@ public:
     Q_INVOKABLE bool buildShapeTemplateFromCurrentImage(double x, double y, double width, double height);
     Q_INVOKABLE bool buildShapeTemplateFromCurrentImageWithParams(double x, double y, double width, double height, const QVariantMap& params);
     Q_INVOKABLE bool loadShapeGroundTruth(const QString& pathOrUrl);
+    Q_INVOKABLE bool loadFindGroundTruth(const QString& pathOrUrl);
     Q_INVOKABLE QVariantMap runCoarseShapeMatch();
     Q_INVOKABLE QVariantMap runCoarseShapeMatchWithParams(const QVariantMap& params);
     Q_INVOKABLE bool buildShapeTemplateV2FromCurrentModelRoi();
@@ -179,6 +253,8 @@ private:
     QString localFilePath(const QString& pathOrUrl) const;
     void createSyntheticCircleCalipers();
     void createRegressionCircleCalipers();
+    bool applyFindGroundTruthToCalipers();
+    void showFindCircleGroundTruth();
     void runFindCircleRegressionInternal(bool robustOff, const QString& label);
     QString saveSingleCaliperDiagnosticsToFile() const;
     void setStatus(const QString& status);
@@ -191,6 +267,7 @@ private:
     QString m_singleCaliperDiagnostics;
     QString m_findLineDiagnostics;
     QString m_findCircleDiagnostics;
+    FindGroundTruthData m_findGroundTruth;
     VisionTools::Matching::GrayTemplate m_grayTemplate;
     QRect m_grayTemplateRoi;
     QString m_grayMatchDiagnostics;
