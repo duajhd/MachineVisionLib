@@ -40,6 +40,9 @@ class VISIONDISPLAY_API VisionDisplayItem : public QQuickItem
     Q_PROPERTY(QString selectedRoiId READ selectedRoiId NOTIFY selectedRoiIdChanged)
     Q_PROPERTY(bool autoFitOnNewImage READ autoFitOnNewImage WRITE setAutoFitOnNewImage NOTIFY autoFitOnNewImageChanged)
     Q_PROPERTY(bool keepViewTransformOnNewImage READ keepViewTransformOnNewImage WRITE setKeepViewTransformOnNewImage NOTIFY keepViewTransformOnNewImageChanged)
+    Q_PROPERTY(bool retainCpuImage READ retainCpuImage WRITE setRetainCpuImage NOTIFY retainCpuImageChanged)
+    Q_PROPERTY(int maxDebugOverlayPoints READ maxDebugOverlayPoints WRITE setMaxDebugOverlayPoints NOTIFY maxDebugOverlayPointsChanged)
+    Q_PROPERTY(bool debugLabelsEnabled READ debugLabelsEnabled WRITE setDebugLabelsEnabled NOTIFY debugLabelsEnabledChanged)
     Q_PROPERTY(QRectF modelRoi READ modelRoi WRITE setModelRoi NOTIFY modelRoiChanged)
     Q_PROPERTY(bool modelRoiVisible READ modelRoiVisible WRITE setModelRoiVisible NOTIFY modelRoiVisibleChanged)
     Q_PROPERTY(bool modelRoiEditable READ modelRoiEditable WRITE setModelRoiEditable NOTIFY modelRoiEditableChanged)
@@ -89,6 +92,15 @@ public:
     bool keepViewTransformOnNewImage() const;
     Q_INVOKABLE void setKeepViewTransformOnNewImage(bool enabled);
 
+    bool retainCpuImage() const;
+    Q_INVOKABLE void setRetainCpuImage(bool enabled);
+
+    int maxDebugOverlayPoints() const;
+    Q_INVOKABLE void setMaxDebugOverlayPoints(int maxPoints);
+
+    bool debugLabelsEnabled() const;
+    Q_INVOKABLE void setDebugLabelsEnabled(bool enabled);
+
     QRectF modelRoi() const;
     Q_INVOKABLE void setModelRoi(const QRectF& roi);
     bool modelRoiVisible() const;
@@ -97,8 +109,8 @@ public:
     Q_INVOKABLE void setModelRoiEditable(bool editable);
     Q_INVOKABLE void resetModelRoi();
 
-    // Thread-safe frame entry points. These methods copy input pixels before returning
-    // and use a queued call when invoked outside the item's owning thread.
+    // Thread-safe frame entry points. QImage input keeps Qt implicit sharing when possible;
+    // raw input is copied into display-owned storage.
     void setImage(const QImage& image);
     Q_INVOKABLE void clearImage();
     void updateFrame(const QImage& image);
@@ -193,6 +205,9 @@ signals:
     void selectedRoiIdChanged();
     void autoFitOnNewImageChanged();
     void keepViewTransformOnNewImageChanged();
+    void retainCpuImageChanged();
+    void maxDebugOverlayPointsChanged();
+    void debugLabelsEnabledChanged();
     void modelRoiChanged();
     void modelRoiVisibleChanged();
     void modelRoiEditableChanged();
@@ -303,11 +318,15 @@ private:
     void markOverlayDirty();
 
     QImage m_image;
+    QSize m_imageSize;
     quint64 m_frameSequence = 0;
     bool m_textureDirty = true;
     bool m_overlayDirty = true;
     bool m_autoFitOnNewImage = true;
     bool m_keepViewTransformOnNewImage = false;
+    bool m_retainCpuImage = true;
+    int m_maxDebugOverlayPoints = 2000;
+    bool m_debugLabelsEnabled = false;
     CoordinateMapper m_mapper;
     RoiManager m_rois;
     double m_minZoom = 0.05;

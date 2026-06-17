@@ -37,10 +37,11 @@ namespace VisionDisplay {
 namespace {
 
 constexpr int defaultGraphicLayer = static_cast<int>(DisplayLayer::Result);
-constexpr int circleSegments = 96;
 constexpr double pi = 3.14159265358979323846;
 constexpr int maxGeometryPoints = 100000;
 constexpr double minModelRoiSize = 32.0;
+constexpr int minCurveSegments = 16;
+constexpr int maxCurveSegments = 192;
 
 bool isFiniteValue(double value)
 {
@@ -161,15 +162,26 @@ QVector<QPointF> rectPoints(const QRectF& rect)
     };
 }
 
-QVector<QPointF> circlePoints(const QPointF& center, double radius)
+int curveSegmentsForScreenRadius(double imageRadius, double zoom, int minimum, int maximum)
+{
+    if (!isFiniteValue(imageRadius) || imageRadius <= 0.0) {
+        return minimum;
+    }
+    const double screenRadius = std::max(1.0, imageRadius * std::max(0.000001, zoom));
+    const int byCircumference = static_cast<int>(std::ceil((2.0 * pi * screenRadius) / 8.0));
+    return std::clamp(byCircumference, minimum, maximum);
+}
+
+QVector<QPointF> circlePoints(const QPointF& center, double radius, double zoom)
 {
     if (!isFinitePoint(center) || !isFiniteValue(radius) || radius <= 0.0) {
         return {};
     }
+    const int segments = curveSegmentsForScreenRadius(radius, zoom, minCurveSegments, maxCurveSegments);
     QVector<QPointF> points;
-    points.reserve(circleSegments + 1);
-    for (int i = 0; i <= circleSegments; ++i) {
-        const double angle = (static_cast<double>(i) / circleSegments) * 2.0 * pi;
+    points.reserve(segments + 1);
+    for (int i = 0; i <= segments; ++i) {
+        const double angle = (static_cast<double>(i) / segments) * 2.0 * pi;
         points.push_back(QPointF(center.x() + std::cos(angle) * radius,
                                  center.y() + std::sin(angle) * radius));
     }
@@ -218,13 +230,16 @@ QVector<QPointF> rotatedRectPoints(const QPointF& center, double width, double h
     return points;
 }
 
-QVector<QPointF> arcPoints(const QPointF& center, double radius, double startAngleDeg, double spanAngleDeg)
+QVector<QPointF> arcPoints(const QPointF& center, double radius, double startAngleDeg, double spanAngleDeg, double zoom)
 {
     if (!isFinitePoint(center) || !isFiniteValue(radius) || !isFiniteValue(startAngleDeg) || !isFiniteValue(spanAngleDeg)
         || radius <= 0.0 || std::abs(spanAngleDeg) <= 0.0001) {
         return {};
     }
-    const int segments = std::clamp(static_cast<int>(std::ceil(std::abs(spanAngleDeg) / 6.0)), 12, 720);
+    const int fullCircleSegments = curveSegmentsForScreenRadius(radius, zoom, minCurveSegments, maxCurveSegments);
+    const int segments = std::clamp(static_cast<int>(std::ceil(fullCircleSegments * std::abs(spanAngleDeg) / 360.0)),
+                                    4,
+                                    maxCurveSegments);
     QVector<QPointF> points;
     points.reserve(segments + 1);
     for (int i = 0; i <= segments; ++i) {
@@ -241,14 +256,18 @@ QVector<QPointF> ellipsePoints(const QPointF& center,
                                double radiusB,
                                double angleDeg,
                                double startAngleDeg,
-                               double spanAngleDeg)
+                               double spanAngleDeg,
+                               double zoom)
 {
     if (!isFinitePoint(center) || !isFiniteValue(radiusA) || !isFiniteValue(radiusB) || !isFiniteValue(angleDeg)
         || !isFiniteValue(startAngleDeg) || !isFiniteValue(spanAngleDeg)
         || radiusA <= 0.0 || radiusB <= 0.0 || std::abs(spanAngleDeg) <= 0.0001) {
         return {};
     }
-    const int segments = std::clamp(static_cast<int>(std::ceil(std::abs(spanAngleDeg) / 5.0)), 24, 720);
+    const int fullCircleSegments = curveSegmentsForScreenRadius(std::max(radiusA, radiusB), zoom, minCurveSegments, maxCurveSegments);
+    const int segments = std::clamp(static_cast<int>(std::ceil(fullCircleSegments * std::abs(spanAngleDeg) / 360.0)),
+                                    8,
+                                    maxCurveSegments);
     const double angleRad = angleDeg * pi / 180.0;
     const double c = std::cos(angleRad);
     const double s = std::sin(angleRad);
@@ -981,6 +1000,55 @@ void VisionDisplayItem::setKeepViewTransformOnNewImage(bool enabled)
     emit keepViewTransformOnNewImageChanged();
 }
 
+bool VisionDisplayItem::retainCpuImage() const
+{
+    return m_retainCpuImage;
+}
+
+void VisionDisplayItem::setRetainCpuImage(bool enabled)
+{
+    if (m_retainCpuImage == enabled) {
+        return;
+    }
+
+    m_retainCpuImage = enabled;
+    if (!m_retainCpuImage && !m_textureDirty) {
+        m_image = QImage();
+    }
+    emit retainCpuImageChanged();
+}
+
+int VisionDisplayItem::maxDebugOverlayPoints() const
+{
+    return m_maxDebugOverlayPoints;
+}
+
+void VisionDisplayItem::setMaxDebugOverlayPoints(int maxPoints)
+{
+    const int next = std::max(0, maxPoints);
+    if (m_maxDebugOverlayPoints == next) {
+        return;
+    }
+
+    m_maxDebugOverlayPoints = next;
+    emit maxDebugOverlayPointsChanged();
+}
+
+bool VisionDisplayItem::debugLabelsEnabled() const
+{
+    return m_debugLabelsEnabled;
+}
+
+void VisionDisplayItem::setDebugLabelsEnabled(bool enabled)
+{
+    if (m_debugLabelsEnabled == enabled) {
+        return;
+    }
+
+    m_debugLabelsEnabled = enabled;
+    emit debugLabelsEnabledChanged();
+}
+
 QRectF VisionDisplayItem::modelRoi() const
 {
     return m_modelRoi;
@@ -1053,6 +1121,7 @@ void VisionDisplayItem::clearImage()
     }
 
     m_image = QImage();
+    m_imageSize = QSize();
     ++m_frameSequence;
     m_mapper.setImageSize(0, 0);
     m_textureDirty = true;
@@ -1393,7 +1462,7 @@ bool VisionDisplayItem::saveScreenshot(const QString& path, bool withOverlay) co
                 break;
             case GraphicType::Circle:
             case GraphicType::FittedCircle:
-                drawPolyline(&painter, circlePoints(graphic.center, graphic.radius), m_mapper, false);
+                drawPolyline(&painter, circlePoints(graphic.center, graphic.radius, m_mapper.zoom()), m_mapper, false);
                 break;
             case GraphicType::Text:
             case GraphicType::StatusText:
@@ -1427,7 +1496,7 @@ bool VisionDisplayItem::saveScreenshot(const QString& path, bool withOverlay) co
                 break;
             case GraphicType::Arc:
                 drawPolyline(&painter,
-                             arcPoints(graphic.center, graphic.radius, graphic.startAngleDeg, graphic.spanAngleDeg),
+                             arcPoints(graphic.center, graphic.radius, graphic.startAngleDeg, graphic.spanAngleDeg, m_mapper.zoom()),
                              m_mapper,
                              false);
                 break;
@@ -1822,7 +1891,7 @@ void VisionDisplayItem::setOverlayData(const QString& overlayId, const VisionDis
         graphic.style.lineWidth = std::max(1.0, polyline.width);
         addToolGraphic(graphic, false);
 
-        if (!polyline.label.isEmpty()) {
+        if (m_debugLabelsEnabled && !polyline.label.isEmpty()) {
             GraphicObject label = baseToolGraphic(overlayId,
                                                   QStringLiteral("%1_polyline_label_%2").arg(overlayId).arg(itemIndex++),
                                                   QStringLiteral("Overlay"),
@@ -1849,7 +1918,11 @@ void VisionDisplayItem::setOverlayData(const QString& overlayId, const VisionDis
         addToolGraphic(graphic, false);
     }
 
+    int overlayPointCount = 0;
     for (const OverlayPoint& point : data.points) {
+        if (m_maxDebugOverlayPoints == 0 || overlayPointCount >= m_maxDebugOverlayPoints) {
+            break;
+        }
         GraphicObject marker = baseToolGraphic(overlayId,
                                                QStringLiteral("%1_point_%2").arg(overlayId).arg(itemIndex++),
                                                QStringLiteral("Overlay"),
@@ -1860,8 +1933,9 @@ void VisionDisplayItem::setOverlayData(const QString& overlayId, const VisionDis
         marker.markerSize = std::max(2.0, point.radius * 2.0);
         marker.style.lineWidth = 2.0;
         addToolGraphic(marker, false);
+        ++overlayPointCount;
 
-        if (!point.label.isEmpty()) {
+        if (m_debugLabelsEnabled && !point.label.isEmpty()) {
             GraphicObject label = baseToolGraphic(overlayId,
                                                   QStringLiteral("%1_point_label_%2").arg(overlayId).arg(itemIndex++),
                                                   QStringLiteral("Overlay"),
@@ -1875,20 +1949,22 @@ void VisionDisplayItem::setOverlayData(const QString& overlayId, const VisionDis
         }
     }
 
-    for (const OverlayText& text : data.texts) {
-        if (text.text.isEmpty()) {
-            continue;
+    if (m_debugLabelsEnabled) {
+        for (const OverlayText& text : data.texts) {
+            if (text.text.isEmpty()) {
+                continue;
+            }
+            GraphicObject graphic = baseToolGraphic(overlayId,
+                                                    QStringLiteral("%1_text_%2").arg(overlayId).arg(itemIndex++),
+                                                    QStringLiteral("Overlay"),
+                                                    GraphicType::Text,
+                                                    text.color);
+            graphic.layer = static_cast<int>(DisplayLayer::Debug);
+            graphic.textPosition = text.pos;
+            graphic.text = text.text;
+            graphic.style.fontPixelSize = std::max(1, text.fontSize);
+            addToolGraphic(graphic, false);
         }
-        GraphicObject graphic = baseToolGraphic(overlayId,
-                                                QStringLiteral("%1_text_%2").arg(overlayId).arg(itemIndex++),
-                                                QStringLiteral("Overlay"),
-                                                GraphicType::Text,
-                                                text.color);
-        graphic.layer = static_cast<int>(DisplayLayer::Debug);
-        graphic.textPosition = text.pos;
-        graphic.text = text.text;
-        graphic.style.fontPixelSize = std::max(1, text.fontSize);
-        addToolGraphic(graphic, false);
     }
 
     markOverlayDirty();
@@ -2012,7 +2088,11 @@ void VisionDisplayItem::addEdgePoint(const QString& toolId, const QString& id, d
 void VisionDisplayItem::addEdgePoints(const QString& toolId, const QVariantList& points)
 {
     int index = 0;
+    int drawnPoints = 0;
     for (const QVariant& value : points) {
+        if (m_maxDebugOverlayPoints == 0 || drawnPoints >= m_maxDebugOverlayPoints) {
+            break;
+        }
         const QVariantMap item = value.toMap();
         if (!item.value(QStringLiteral("valid"), true).toBool()) {
             ++index;
@@ -2032,6 +2112,7 @@ void VisionDisplayItem::addEdgePoints(const QString& toolId, const QVariantList&
         edge.center = point;
         edge.markerSize = outlier ? 9.0 : 7.0;
         addToolGraphic(edge, false);
+        ++drawnPoints;
 
         const double nx = item.value(QStringLiteral("nx")).toDouble();
         const double ny = item.value(QStringLiteral("ny")).toDouble();
@@ -2206,7 +2287,7 @@ void VisionDisplayItem::addExpectedEllipse(const QString& toolId,
                                            double spanAngleDeg)
 {
     GraphicObject ellipse = baseToolGraphic(toolId, toolId + QStringLiteral("_expected_ellipse"), QStringLiteral("FindEllipse"), GraphicType::Polyline, QColor(110, 170, 255));
-    ellipse.points = ellipsePoints(QPointF(centerX, centerY), radiusA, radiusB, angleDeg, startAngleDeg, spanAngleDeg);
+    ellipse.points = ellipsePoints(QPointF(centerX, centerY), radiusA, radiusB, angleDeg, startAngleDeg, spanAngleDeg, m_mapper.zoom());
     ellipse.style.lineWidth = 1.5;
     addToolGraphic(ellipse);
 }
@@ -2223,7 +2304,7 @@ void VisionDisplayItem::addFittedEllipseResult(const QString& toolId,
 {
     const bool ok = score >= 0.5;
     GraphicObject ellipse = baseToolGraphic(toolId, toolId + QStringLiteral("_fitted_ellipse"), QStringLiteral("FindEllipse"), GraphicType::Polyline, ok ? QColor(40, 255, 120) : QColor(255, 80, 80), ok);
-    ellipse.points = ellipsePoints(QPointF(centerX, centerY), radiusA, radiusB, angleDeg, 0.0, 360.0);
+    ellipse.points = ellipsePoints(QPointF(centerX, centerY), radiusA, radiusB, angleDeg, 0.0, 360.0, m_mapper.zoom());
     ellipse.style.lineWidth = 2.5;
     addToolGraphic(ellipse, false);
 
@@ -2310,7 +2391,13 @@ void VisionDisplayItem::addCaliperResult(const QString& toolId, double centerX, 
 {
     addLineCaliper(toolId, QStringLiteral("main"), centerX, centerY, width, height, angleDeg, searchDirectionAngleDeg, bestIndex >= 0, centerX, centerY, score);
     int index = 0;
+    int drawnPoints = 0;
     for (const QVariant& value : edgePoints) {
+        const bool selected = index == bestIndex;
+        if (!selected && (m_maxDebugOverlayPoints == 0 || drawnPoints >= m_maxDebugOverlayPoints)) {
+            ++index;
+            continue;
+        }
         QPointF p;
         if (value.canConvert<QPointF>()) {
             p = value.toPointF();
@@ -2322,10 +2409,11 @@ void VisionDisplayItem::addCaliperResult(const QString& toolId, double centerX, 
             ++index;
             continue;
         }
-        GraphicObject edge = baseToolGraphic(toolId, QStringLiteral("%1_candidate_%2").arg(toolId).arg(index), QStringLiteral("Caliper"), GraphicType::PointMarker, index == bestIndex ? QColor(40, 255, 90) : QColor(255, 210, 80), true);
+        GraphicObject edge = baseToolGraphic(toolId, QStringLiteral("%1_candidate_%2").arg(toolId).arg(index), QStringLiteral("Caliper"), GraphicType::PointMarker, selected ? QColor(40, 255, 90) : QColor(255, 210, 80), true);
         edge.center = p;
-        edge.markerSize = index == bestIndex ? 12.0 : 7.0;
+        edge.markerSize = selected ? 12.0 : 7.0;
         addToolGraphic(edge, false);
+        ++drawnPoints;
         ++index;
     }
     addToolStatusText(toolId, centerX + width * 0.5, centerY - height * 0.5, QStringLiteral("%1 Score=%2").arg(label).arg(score, 0, 'f', 2), score >= 0.5);
@@ -2377,10 +2465,16 @@ void VisionDisplayItem::addCaliperEdgePoints(const QString& toolId,
                                              bool showCandidateLabels)
 {
     int index = 0;
+    int drawnPoints = 0;
     QPointF selectedPoint;
     bool hasSelected = false;
 
     for (const QVariant& value : edgePoints) {
+        const bool selected = index == selectedIndex;
+        if (!selected && (m_maxDebugOverlayPoints == 0 || drawnPoints >= m_maxDebugOverlayPoints)) {
+            ++index;
+            continue;
+        }
         QPointF point;
         QVariantMap map;
         if (value.canConvert<QPointF>()) {
@@ -2395,7 +2489,6 @@ void VisionDisplayItem::addCaliperEdgePoints(const QString& toolId,
             continue;
         }
 
-        const bool selected = index == selectedIndex;
         const bool withinExpected = map.value(QStringLiteral("withinExpected"), true).toBool();
         const QColor markerColor = selected
             ? QColor(40, 255, 90)
@@ -2410,8 +2503,9 @@ void VisionDisplayItem::addCaliperEdgePoints(const QString& toolId,
         marker.markerSize = selected ? 12.0 : (withinExpected ? 7.0 : 9.0);
         marker.style.lineWidth = selected ? 2.5 : 1.5;
         addToolGraphic(marker, false);
+        ++drawnPoints;
 
-        if (showCandidateLabels) {
+        if (showCandidateLabels && m_debugLabelsEnabled) {
             const double response = map.value(QStringLiteral("response")).toDouble();
             const double position1D = map.value(QStringLiteral("position1D")).toDouble();
             GraphicObject text = baseToolGraphic(toolId,
@@ -2471,6 +2565,7 @@ void VisionDisplayItem::addSingleCaliperDebugOverlay(const QString& toolId,
     addToolGraphic(searchArrow, false);
 
     int index = 0;
+    int drawnPoints = 0;
     QPointF selectedPoint;
     QPointF selectedNormal;
     double selectedResponse = 0.0;
@@ -2478,6 +2573,11 @@ void VisionDisplayItem::addSingleCaliperDebugOverlay(const QString& toolId,
     bool hasSelected = false;
 
     for (const QVariant& value : edgePoints) {
+        const bool selected = index == selectedIndex;
+        if (!selected && (m_maxDebugOverlayPoints == 0 || drawnPoints >= m_maxDebugOverlayPoints)) {
+            ++index;
+            continue;
+        }
         const QVariantMap item = value.toMap();
         const QPointF point(item.value(QStringLiteral("x")).toDouble(),
                             item.value(QStringLiteral("y")).toDouble());
@@ -2485,7 +2585,6 @@ void VisionDisplayItem::addSingleCaliperDebugOverlay(const QString& toolId,
             ++index;
             continue;
         }
-        const bool selected = index == selectedIndex;
         GraphicObject marker = baseToolGraphic(toolId,
                                                QStringLiteral("%1_candidate_%2").arg(toolId).arg(index),
                                                QStringLiteral("SingleCaliper"),
@@ -2496,6 +2595,7 @@ void VisionDisplayItem::addSingleCaliperDebugOverlay(const QString& toolId,
         marker.markerSize = selected ? 14.0 : 7.0;
         marker.style.lineWidth = selected ? 2.5 : 1.5;
         addToolGraphic(marker, false);
+        ++drawnPoints;
 
         if (selected) {
             const QPointF normal(item.value(QStringLiteral("nx")).toDouble(),
@@ -2732,7 +2832,7 @@ QVariantMap VisionDisplayItem::editableCaliperGeometry(const QString& toolId) co
 
 QSGNode* VisionDisplayItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
 {
-    if (m_image.isNull() || !window()) {
+    if (!window() || (m_image.isNull() && (!oldNode || m_imageSize.isEmpty()))) {
         delete oldNode;
         return nullptr;
     }
@@ -2744,17 +2844,34 @@ QSGNode* VisionDisplayItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDat
         m_overlayDirty = true;
     }
 
-    if (m_textureDirty || !rootNode->imageTexture) {
+    if ((m_textureDirty || !rootNode->imageTexture) && !m_image.isNull()) {
+        QSGTexture* oldTexture = rootNode->imageTexture;
+        QSGTexture* placeholderTexture = nullptr;
+        if (oldTexture) {
+            QImage placeholderImage(1, 1, QImage::Format_RGBA8888_Premultiplied);
+            placeholderImage.fill(Qt::transparent);
+            placeholderTexture = window()->createTextureFromImage(placeholderImage);
+            if (placeholderTexture) {
+                rootNode->imageNode->setTexture(placeholderTexture);
+                rootNode->imageTexture = placeholderTexture;
+                delete oldTexture;
+                oldTexture = nullptr;
+            }
+        }
+
         QSGTexture* texture = window()->createTextureFromImage(m_image);
         if (!texture) {
             return rootNode;
         }
         texture->setFiltering(QSGTexture::Linear);
-        QSGTexture* oldTexture = rootNode->imageTexture;
         rootNode->imageTexture = texture;
         rootNode->imageNode->setTexture(texture);
+        delete placeholderTexture;
         delete oldTexture;
         m_textureDirty = false;
+        if (!m_retainCpuImage) {
+            m_image = QImage();
+        }
     }
 
     rootNode->imageNode->setRect(imageViewRect());
@@ -2847,7 +2964,7 @@ QSGNode* VisionDisplayItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDat
                                          m_mapper.zoom());
             break;
         case GraphicType::Circle:
-            graphicNode = createLineNode(mapPoints(circlePoints(graphic.center, graphic.radius), m_mapper),
+            graphicNode = createLineNode(mapPoints(circlePoints(graphic.center, graphic.radius, m_mapper.zoom()), m_mapper),
                                          QSGGeometry::DrawLineStrip,
                                          graphic.style,
                                          m_mapper.zoom());
@@ -2920,7 +3037,7 @@ QSGNode* VisionDisplayItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDat
                                          m_mapper.zoom());
             break;
         case GraphicType::FittedCircle:
-            graphicNode = createLineNode(mapPoints(circlePoints(graphic.center, graphic.radius), m_mapper),
+            graphicNode = createLineNode(mapPoints(circlePoints(graphic.center, graphic.radius, m_mapper.zoom()), m_mapper),
                                          QSGGeometry::DrawLineStrip,
                                          graphic.style,
                                          m_mapper.zoom());
@@ -2942,7 +3059,8 @@ QSGNode* VisionDisplayItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDat
             graphicNode = createLineNode(mapPoints(arcPoints(graphic.center,
                                                              graphic.radius,
                                                              graphic.startAngleDeg,
-                                                             graphic.spanAngleDeg),
+                                                             graphic.spanAngleDeg,
+                                                             m_mapper.zoom()),
                                                    m_mapper),
                                          QSGGeometry::DrawLineStrip,
                                          graphic.style,
@@ -3181,7 +3299,7 @@ QRectF VisionDisplayItem::imageViewRect() const
 {
     const QPointF topLeft = m_mapper.imageToView(QPointF(0.0, 0.0));
     return QRectF(topLeft,
-                  QSizeF(m_image.width() * m_mapper.zoom(), m_image.height() * m_mapper.zoom()));
+                  QSizeF(m_imageSize.width() * m_mapper.zoom(), m_imageSize.height() * m_mapper.zoom()));
 }
 
 void VisionDisplayItem::updateMapperViewSize()
@@ -3964,13 +4082,14 @@ void VisionDisplayItem::applyFrame(FrameData frame)
         return;
     }
 
-    const QSize oldSize = m_image.size();
+    const QSize oldSize = m_imageSize;
     m_image = std::move(frame.image);
+    m_imageSize = m_image.size();
     ++m_frameSequence;
-    m_mapper.setImageSize(m_image.width(), m_image.height());
+    m_mapper.setImageSize(m_imageSize.width(), m_imageSize.height());
     m_textureDirty = true;
 
-    if (m_autoFitOnNewImage && !m_keepViewTransformOnNewImage && oldSize != m_image.size()) {
+    if (m_autoFitOnNewImage && !m_keepViewTransformOnNewImage && oldSize != m_imageSize) {
         fitToWindow();
         return;
     }
@@ -3992,7 +4111,7 @@ FrameData VisionDisplayItem::frameFromImage(const QImage& image)
     case QImage::Format_RGB888:
     case QImage::Format_RGBA8888:
     case QImage::Format_RGBA8888_Premultiplied:
-        frame.image = image.copy();
+        frame.image = image;
         break;
     default:
         frame.image = image.convertToFormat(QImage::Format_RGBA8888);

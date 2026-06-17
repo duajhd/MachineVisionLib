@@ -30,6 +30,11 @@ Window {
         }
     }
 
+    function grayMatchMinScore() { return Number(grayMatchMinScoreField.text) }
+    function grayMatchStepX() { return Number(grayMatchStepXField.text) }
+    function grayMatchStepY() { return Number(grayMatchStepYField.text) }
+    function grayMatchTopK() { return Number(grayMatchTopKField.text) }
+
     function findMinResponse() { return Number(findMinResponseField.text) }
     function findCaliperCount() { return Number(findCaliperCountField.text) }
     function findProjectionWidth() { return Number(findProjectionWidthField.text) }
@@ -78,6 +83,12 @@ Window {
                 }
 
                 Button {
+                    text: "Create Gray Template"
+                    visible: enableShapeMatchUi
+                    onClicked: integratedController.buildGrayTemplateFromCurrentModelRoi()
+                }
+
+                Button {
                     text: "Build Model V2"
                     visible: enableShapeMatchUi
                     onClicked: integratedController.buildShapeTemplateV2FromCurrentModelRoiWithParams(shapeTemplateParams())
@@ -87,6 +98,16 @@ Window {
                     text: "Run Coarse Match"
                     visible: enableShapeMatchUi
                     onClicked: integratedController.runCoarseShapeMatchWithParams(shapeTemplateParams())
+                }
+
+                Button {
+                    text: "Run Gray Template Match"
+                    visible: enableShapeMatchUi
+                    onClicked: integratedController.runGrayTemplateMatch(grayMatchMinScore(),
+                                                                         grayMatchStepX(),
+                                                                         grayMatchStepY(),
+                                                                         grayMatchTopK(),
+                                                                         grayMatchSubpixelCheck.checked)
                 }
 
                 Button {
@@ -154,7 +175,7 @@ Window {
                 }
 
                 Label {
-                    width: parent.width - (enableShapeMatchUi ? 1030 : 720)
+                    width: parent.width - (enableShapeMatchUi ? 1280 : 720)
                     height: parent.height
                     verticalAlignment: Text.AlignVCenter
                     elide: Text.ElideRight
@@ -465,6 +486,73 @@ Window {
                             text: "Extract Contour"
                             onClicked: integratedController.buildShapeTemplateFromCurrentModelRoiWithParams(shapeTemplateParams())
                         }
+
+                        Label {
+                            width: parent.width
+                            text: "Gray Template Match"
+                            color: "#f0f4f8"
+                            font.pixelSize: 15
+                            font.bold: true
+                        }
+
+                        Label { text: "Min score"; color: "#cfd6de" }
+                        TextField {
+                            id: grayMatchMinScoreField
+                            width: parent.width
+                            text: "0.70"
+                            inputMethodHints: Qt.ImhFormattedNumbersOnly
+                        }
+
+                        Label { text: "Search step"; color: "#cfd6de" }
+                        Row {
+                            width: parent.width
+                            spacing: 8
+                            TextField {
+                                id: grayMatchStepXField
+                                width: (parent.width - parent.spacing) / 2
+                                text: "1"
+                                inputMethodHints: Qt.ImhDigitsOnly
+                                validator: IntValidator { bottom: 1; top: 128 }
+                            }
+                            TextField {
+                                id: grayMatchStepYField
+                                width: (parent.width - parent.spacing) / 2
+                                text: "1"
+                                inputMethodHints: Qt.ImhDigitsOnly
+                                validator: IntValidator { bottom: 1; top: 128 }
+                            }
+                        }
+
+                        Label { text: "Top K"; color: "#cfd6de" }
+                        TextField {
+                            id: grayMatchTopKField
+                            width: parent.width
+                            text: "5"
+                            inputMethodHints: Qt.ImhDigitsOnly
+                            validator: IntValidator { bottom: 1; top: 128 }
+                        }
+
+                        CheckBox {
+                            id: grayMatchSubpixelCheck
+                            text: "Subpixel refine"
+                            checked: true
+                        }
+
+                        Button {
+                            width: parent.width
+                            text: "Create Gray Template"
+                            onClicked: integratedController.buildGrayTemplateFromCurrentModelRoi()
+                        }
+
+                        Button {
+                            width: parent.width
+                            text: "Run Gray Template Match"
+                            onClicked: integratedController.runGrayTemplateMatch(grayMatchMinScore(),
+                                                                                 grayMatchStepX(),
+                                                                                 grayMatchStepY(),
+                                                                                 grayMatchTopK(),
+                                                                                 grayMatchSubpixelCheck.checked)
+                        }
                         }
                     }
                 }
@@ -477,6 +565,9 @@ Window {
                 VisionDisplay {
                     id: display
                     anchors.fill: parent
+                    retainCpuImage: false
+                    maxDebugOverlayPoints: 2000
+                    debugLabelsEnabled: false
                 }
             }
         }

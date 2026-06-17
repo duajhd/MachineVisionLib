@@ -5332,6 +5332,16 @@ bool IntegratedDemoController::buildGrayTemplateFromCurrentImage(double x, doubl
     return ok;
 }
 
+bool IntegratedDemoController::buildGrayTemplateFromCurrentModelRoi()
+{
+    if (!m_display) {
+        setStatus(QStringLiteral("Display not ready"));
+        return false;
+    }
+    const QRectF roi = m_display->modelRoi();
+    return buildGrayTemplateFromCurrentImage(roi.x(), roi.y(), roi.width(), roi.height());
+}
+
 QVariantMap IntegratedDemoController::runGrayMatch(double searchX,
                                                    double searchY,
                                                    double searchWidth,
@@ -5451,6 +5461,23 @@ QVariantMap IntegratedDemoController::runGrayMatch(double searchX,
                   .arg(result.ok ? QStringLiteral("OK") : QStringLiteral("NG"))
                   .arg(result.score, 0, 'f', 3));
     return output;
+}
+
+QVariantMap IntegratedDemoController::runGrayTemplateMatch(double minScore,
+                                                           int stepX,
+                                                           int stepY,
+                                                           int topK,
+                                                           bool enableSubpixelRefine)
+{
+    return runGrayMatch(0.0,
+                        0.0,
+                        static_cast<double>(m_image.width()),
+                        static_cast<double>(m_image.height()),
+                        minScore,
+                        stepX,
+                        stepY,
+                        topK,
+                        enableSubpixelRefine);
 }
 
 QString IntegratedDemoController::lastGrayMatchDiagnostics() const

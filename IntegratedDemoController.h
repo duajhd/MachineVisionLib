@@ -207,6 +207,7 @@ public:
     Q_INVOKABLE void clearFindCircleGraphics();
     Q_INVOKABLE void clearFindEllipseGraphics();
     Q_INVOKABLE bool buildGrayTemplateFromCurrentImage(double x, double y, double width, double height);
+    Q_INVOKABLE bool buildGrayTemplateFromCurrentModelRoi();
     Q_INVOKABLE QVariantMap runGrayMatch(double searchX,
                                          double searchY,
                                          double searchWidth,
@@ -216,6 +217,11 @@ public:
                                          int stepY,
                                          int topK,
                                          bool enableSubpixelRefine);
+    Q_INVOKABLE QVariantMap runGrayTemplateMatch(double minScore,
+                                                 int stepX,
+                                                 int stepY,
+                                                 int topK,
+                                                 bool enableSubpixelRefine);
     Q_INVOKABLE QString lastGrayMatchDiagnostics() const;
     Q_INVOKABLE void clearGrayMatchGraphics();
     Q_INVOKABLE void showEditableShapeTemplateRoi();
