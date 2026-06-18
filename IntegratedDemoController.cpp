@@ -6096,6 +6096,8 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     pyramidOptions.level2AngleStepDeg = doubleParam(uiParams, QStringLiteral("level2AngleStepDeg"), 5.0);
     pyramidOptions.level1AngleStepDeg = doubleParam(uiParams, QStringLiteral("level1AngleStepDeg"), 2.0);
     pyramidOptions.level0AngleStepDeg = doubleParam(uiParams, QStringLiteral("level0AngleStepDeg"), 1.0);
+    pyramidOptions.angleStartDeg = doubleParam(uiParams, QStringLiteral("angleStartDeg"), 0.0);
+    pyramidOptions.angleEndDeg = doubleParam(uiParams, QStringLiteral("angleEndDeg"), 360.0);
     pyramidOptions.normalize();
 
     QElapsedTimer pyramidTimer;
@@ -6122,11 +6124,13 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
                     .arg(pyramidResult.profile.finalPoseCountBeforeNms)
                     .arg(pyramidResult.profile.finalNmsSuppressedCount)
                     .arg(pyramidResult.profile.effectiveTemplatePointCount);
-    pyramidLines << QStringLiteral("angleSteps=[%1,%2,%3,%4] minAreaRatio=%5 minScore=%6 topK=%7")
+    pyramidLines << QStringLiteral("angleSteps=[%1,%2,%3,%4] angleRange=[%5,%6] minAreaRatio=%7 minScore=%8 topK=%9")
                     .arg(pyramidOptions.level3AngleStepDeg, 0, 'f', 1)
                     .arg(pyramidOptions.level2AngleStepDeg, 0, 'f', 1)
                     .arg(pyramidOptions.level1AngleStepDeg, 0, 'f', 1)
                     .arg(pyramidOptions.level0AngleStepDeg, 0, 'f', 1)
+                    .arg(pyramidOptions.angleStartDeg, 0, 'f', 1)
+                    .arg(pyramidOptions.angleEndDeg, 0, 'f', 1)
                     .arg(pyramidOptions.minLevel3RectangleAreaRatio, 0, 'f', 2)
                     .arg(pyramidOptions.minScore, 0, 'f', 2)
                     .arg(pyramidOptions.maxLevel3PeaksPerContour);
@@ -6205,6 +6209,8 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     reportParams.insert(QStringLiteral("level2AngleStepDeg"), pyramidOptions.level2AngleStepDeg);
     reportParams.insert(QStringLiteral("level1AngleStepDeg"), pyramidOptions.level1AngleStepDeg);
     reportParams.insert(QStringLiteral("level0AngleStepDeg"), pyramidOptions.level0AngleStepDeg);
+    reportParams.insert(QStringLiteral("angleStartDeg"), pyramidOptions.angleStartDeg);
+    reportParams.insert(QStringLiteral("angleEndDeg"), pyramidOptions.angleEndDeg);
     reportParams.insert(QStringLiteral("minScore"), pyramidOptions.minScore);
     reportParams.insert(QStringLiteral("level3PositionStep"), pyramidOptions.level3PositionStep);
     reportParams.insert(QStringLiteral("refineRadius"), pyramidOptions.refineRadius);

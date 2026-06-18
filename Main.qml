@@ -26,7 +26,9 @@ Window {
             cannyHigh: Number(cannyHighField.text),
             gaussianSigma: Number(gaussianSigmaField.text),
             minContourLength: Number(minContourLengthField.text),
-            minEdgePointCount: Number(minEdgePointCountField.text)
+            minEdgePointCount: Number(minEdgePointCountField.text),
+            angleStartDeg: Number(angleStartField.text),
+            angleEndDeg: Number(angleEndField.text)
         }
     }
 
@@ -479,6 +481,26 @@ Window {
                             text: "20"
                             inputMethodHints: Qt.ImhDigitsOnly
                             validator: IntValidator { bottom: 0; top: 10000 }
+                        }
+
+                        Label { text: "Match angle range"; color: "#cfd6de" }
+                        Row {
+                            width: parent.width
+                            spacing: 8
+                            TextField {
+                                id: angleStartField
+                                width: (parent.width - parent.spacing) / 2
+                                text: "0"
+                                inputMethodHints: Qt.ImhFormattedNumbersOnly
+                                validator: DoubleValidator { bottom: -3600; top: 3600; decimals: 3 }
+                            }
+                            TextField {
+                                id: angleEndField
+                                width: (parent.width - parent.spacing) / 2
+                                text: "360"
+                                inputMethodHints: Qt.ImhFormattedNumbersOnly
+                                validator: DoubleValidator { bottom: -3600; top: 3600; decimals: 3 }
+                            }
                         }
 
                         Button {

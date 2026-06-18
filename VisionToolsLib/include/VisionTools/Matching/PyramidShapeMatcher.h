@@ -27,6 +27,8 @@ struct VISIONTOOLS_API PyramidShapeMatchOptions
     double level2AngleStepDeg = 5.0;
     double level1AngleStepDeg = 2.0;
     double level0AngleStepDeg = 1.0;
+    double angleStartDeg = 0.0;
+    double angleEndDeg = 360.0;
     double minScore = 0.20;
     int level3PositionStep = 2;
     int refineRadius = 5;

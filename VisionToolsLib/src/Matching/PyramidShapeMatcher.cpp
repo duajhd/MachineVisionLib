@@ -23,7 +23,7 @@ constexpr double kLevel3SimilarSideRatioMin = 0.75;
 constexpr double kLevel3SimilarSideRatioMax = 1.35;
 constexpr double kLevel2RefineAngleRangeDeg = 15.0;
 constexpr double kLevel1RefineAngleRangeDeg = 8.0;
-constexpr double kLevel0RefineAngleRangeDeg = 4.0;
+constexpr double kLevel3SimilarAngleRangeDeg = 15.0;
 
 struct LevelData
 {
@@ -398,14 +398,29 @@ RotatedTemplate buildRotatedTemplate(const std::vector<TemplateFeature>& feature
 std::vector<RotatedTemplate> buildRotatedTemplates(const std::vector<TemplateFeature>& features,
                                                    const Scale2D& level0ToLevel,
                                                    double angleStepDeg,
+                                                   double angleStartDeg,
+                                                   double angleEndDeg,
                                                    int orientationBinCount)
 {
     std::vector<RotatedTemplate> templates;
-    const int count = std::max(1, static_cast<int>(std::ceil(360.0 / std::max(1.0e-6, angleStepDeg))));
+    const double step = std::max(1.0e-6, angleStepDeg);
+    const double rawSpan = angleEndDeg - angleStartDeg;
+    const bool fullCircle = std::abs(rawSpan) >= 360.0 - 1.0e-6;
+    double span = fullCircle ? 360.0 : rawSpan;
+    if (span < 0.0) {
+        span += 360.0;
+    }
+    if (span <= 1.0e-6) {
+        span = fullCircle ? 360.0 : step;
+    }
+    const int count = fullCircle
+        ? std::max(1, static_cast<int>(std::ceil(360.0 / step)))
+        : std::max(1, static_cast<int>(std::floor(span / step)) + 1);
     templates.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
+        const double offset = fullCircle ? static_cast<double>(i) * step : std::min(static_cast<double>(i) * step, span);
         RotatedTemplate tmpl = buildRotatedTemplate(features,
-                                                    static_cast<double>(i) * angleStepDeg,
+                                                    Geometry::normalizeAngleDeg(angleStartDeg + offset),
                                                     level0ToLevel,
                                                     orientationBinCount);
         if (!tmpl.features.empty()) {
@@ -413,6 +428,38 @@ std::vector<RotatedTemplate> buildRotatedTemplates(const std::vector<TemplateFea
         }
     }
     return templates;
+}
+
+std::vector<Peak> suppressPeaks(std::vector<Peak> peaks, double nmsAngleStep, int maxPeaks)
+{
+    std::sort(peaks.begin(), peaks.end(), [](const Peak& a, const Peak& b) {
+        if (std::abs(a.score - b.score) > 1.0e-9) return a.score > b.score;
+        if (std::abs(a.angleDeg - b.angleDeg) > 1.0e-9) return a.angleDeg < b.angleDeg;
+        if (a.center.y != b.center.y) return a.center.y < b.center.y;
+        return a.center.x < b.center.x;
+    });
+    std::vector<Peak> nms;
+    for (const Peak& peak : peaks) {
+        bool duplicate = false;
+        for (const Peak& kept : nms) {
+            const double dx = peak.center.x - kept.center.x;
+            const double dy = peak.center.y - kept.center.y;
+            const double angleDiff = std::abs(Geometry::angleDiffDeg(peak.angleDeg, kept.angleDeg));
+            const double oppositeDiff = std::abs(Geometry::angleDiffDeg(peak.angleDeg, Geometry::normalizeAngleDeg(kept.angleDeg + 180.0)));
+            if (std::sqrt(dx * dx + dy * dy) <= 3.0
+                && (angleDiff <= nmsAngleStep || oppositeDiff <= nmsAngleStep)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            nms.push_back(peak);
+            if (static_cast<int>(nms.size()) >= maxPeaks) {
+                break;
+            }
+        }
+    }
+    return nms;
 }
 
 double evaluateAt(const LevelData& level, const RotatedTemplate& tmpl, const cv::Point2f& center)
@@ -513,34 +560,7 @@ std::vector<Peak> searchRoi(const LevelData& level,
             }
         }
     }
-    std::sort(peaks.begin(), peaks.end(), [](const Peak& a, const Peak& b) {
-        if (std::abs(a.score - b.score) > 1.0e-9) return a.score > b.score;
-        if (std::abs(a.angleDeg - b.angleDeg) > 1.0e-9) return a.angleDeg < b.angleDeg;
-        if (a.center.y != b.center.y) return a.center.y < b.center.y;
-        return a.center.x < b.center.x;
-    });
-    std::vector<Peak> nms;
-    for (const Peak& peak : peaks) {
-        bool duplicate = false;
-        for (const Peak& kept : nms) {
-            const double dx = peak.center.x - kept.center.x;
-            const double dy = peak.center.y - kept.center.y;
-            const double angleDiff = std::abs(Geometry::angleDiffDeg(peak.angleDeg, kept.angleDeg));
-            const double oppositeDiff = std::abs(Geometry::angleDiffDeg(peak.angleDeg, Geometry::normalizeAngleDeg(kept.angleDeg + 180.0)));
-            if (std::sqrt(dx * dx + dy * dy) <= 3.0
-                && (angleDiff <= nmsAngleStep || oppositeDiff <= nmsAngleStep)) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (!duplicate) {
-            nms.push_back(peak);
-            if (static_cast<int>(nms.size()) >= maxPeaks) {
-                break;
-            }
-        }
-    }
-    return nms;
+    return suppressPeaks(std::move(peaks), nmsAngleStep, maxPeaks);
 }
 
 std::vector<Peak> refinePeaksToLevel(const std::vector<Peak>& previous,
@@ -719,6 +739,12 @@ void PyramidShapeMatchOptions::normalize()
     level2AngleStepDeg = std::max(1.0, level2AngleStepDeg);
     level1AngleStepDeg = std::max(1.0, level1AngleStepDeg);
     level0AngleStepDeg = std::max(1.0, level0AngleStepDeg);
+    if (!std::isfinite(angleStartDeg)) {
+        angleStartDeg = 0.0;
+    }
+    if (!std::isfinite(angleEndDeg)) {
+        angleEndDeg = 360.0;
+    }
     minScore = std::clamp(minScore, 0.0, 1.0);
     level3PositionStep = std::max(1, level3PositionStep);
     refineRadius = std::max(0, refineRadius);
@@ -789,15 +815,28 @@ PyramidShapeMatchResult PyramidShapeMatcher::match(const TemplateModel& template
     }
     stageTimer.restart();
     const std::vector<RotatedTemplate> templatesL3 =
-        buildRotatedTemplates(templateFeatures, levels[3].fromLevel0, options.level3AngleStepDeg, options.orientationBinCount);
+        buildRotatedTemplates(templateFeatures,
+                              levels[3].fromLevel0,
+                              options.level3AngleStepDeg,
+                              options.angleStartDeg,
+                              options.angleEndDeg,
+                              options.orientationBinCount);
     const std::vector<RotatedTemplate> templatesL2 =
-        buildRotatedTemplates(templateFeatures, levels[2].fromLevel0, options.level2AngleStepDeg, options.orientationBinCount);
+        buildRotatedTemplates(templateFeatures,
+                              levels[2].fromLevel0,
+                              options.level2AngleStepDeg,
+                              options.angleStartDeg,
+                              options.angleEndDeg,
+                              options.orientationBinCount);
     const std::vector<RotatedTemplate> templatesL1 =
-        buildRotatedTemplates(templateFeatures, levels[1].fromLevel0, options.level1AngleStepDeg, options.orientationBinCount);
-    const std::vector<RotatedTemplate> templatesL0 =
-        buildRotatedTemplates(templateFeatures, levels[0].fromLevel0, options.level0AngleStepDeg, options.orientationBinCount);
+        buildRotatedTemplates(templateFeatures,
+                              levels[1].fromLevel0,
+                              options.level1AngleStepDeg,
+                              options.angleStartDeg,
+                              options.angleEndDeg,
+                              options.orientationBinCount);
     result.profile.templateCacheMs = elapsedMsSince(stageTimer);
-    if (templatesL3.empty() || templatesL2.empty() || templatesL1.empty() || templatesL0.empty()) {
+    if (templatesL3.empty() || templatesL2.empty() || templatesL1.empty()) {
         result.message = "failed to build rotated template cache";
         return result;
     }
@@ -857,7 +896,7 @@ PyramidShapeMatchResult PyramidShapeMatcher::match(const TemplateModel& template
         contourDebug.sizeSimilarToTemplate = rectangleSizeSimilar(rect, templateRectL3);
         contourDebug.minScore = options.minScore;
         contourDebug.centerAngleDeg = rect.angleDeg;
-        contourDebug.halfAngleRangeDeg = 180.0;
+        contourDebug.halfAngleRangeDeg = contourDebug.sizeSimilarToTemplate ? kLevel3SimilarAngleRangeDeg : 180.0;
         if (contourDebug.sizeSimilarToTemplate) {
             const cv::Rect centerRoi = Geometry::clipRect(cv::Rect(cvRound(rect.center.x),
                                                                    cvRound(rect.center.y),
@@ -865,27 +904,50 @@ PyramidShapeMatchResult PyramidShapeMatcher::match(const TemplateModel& template
                                                                    1),
                                                           levels[3].gray.size());
             contourDebug.centerRoiL3 = centerRoi;
-            contourDebug.searchMode = "center_aligned_360";
+            contourDebug.searchMode = "center_aligned_rect_angle_pm15_and_180";
             if (!centerRoi.empty()) {
-                SearchRoiTrace trace;
-                contourPeaks = searchRoi(levels[3],
-                                         templatesL3,
-                                         centerRoi,
-                                         contourId,
-                                         0.0,
-                                         180.0,
-                                         false,
-                                         options.level3AngleStepDeg,
-                                         1,
-                                         options.maxLevel3PeaksPerContour,
-                                         options.minScore,
-                                         &trace);
-                contourDebug.evaluatedPoseCount = trace.evaluatedPoseCount;
-                contourDebug.bestScore = trace.bestScore;
-                contourDebug.bestCenterL3 = trace.bestCenter;
-                contourDebug.bestAngleDeg = trace.bestAngleDeg;
-                contourDebug.fullAngleAtCenterBestScore = trace.bestScore;
-                contourDebug.fullAngleAtCenterBestAngleDeg = trace.bestAngleDeg;
+                const double relativeRectAngle =
+                    Geometry::normalizeAngleDeg(static_cast<double>(rect.angleDeg) - static_cast<double>(templateRectL3.angleDeg));
+                SearchRoiTrace trace0;
+                std::vector<Peak> peaks0 = searchRoi(levels[3],
+                                                     templatesL3,
+                                                     centerRoi,
+                                                     contourId,
+                                                     relativeRectAngle,
+                                                     kLevel3SimilarAngleRangeDeg,
+                                                     true,
+                                                     options.level3AngleStepDeg,
+                                                     1,
+                                                     options.maxLevel3PeaksPerContour,
+                                                     options.minScore,
+                                                     &trace0);
+                const double oppositeAngle = Geometry::normalizeAngleDeg(relativeRectAngle + 180.0);
+                SearchRoiTrace trace180;
+                std::vector<Peak> peaks180 = searchRoi(levels[3],
+                                                       templatesL3,
+                                                       centerRoi,
+                                                       contourId,
+                                                       oppositeAngle,
+                                                       kLevel3SimilarAngleRangeDeg,
+                                                       true,
+                                                       options.level3AngleStepDeg,
+                                                       1,
+                                                       options.maxLevel3PeaksPerContour,
+                                                       options.minScore,
+                                                       &trace180);
+                contourPeaks.reserve(peaks0.size() + peaks180.size());
+                contourPeaks.insert(contourPeaks.end(), peaks0.begin(), peaks0.end());
+                contourPeaks.insert(contourPeaks.end(), peaks180.begin(), peaks180.end());
+                contourPeaks = suppressPeaks(std::move(contourPeaks),
+                                             options.level3AngleStepDeg,
+                                             options.maxLevel3PeaksPerContour);
+                contourDebug.evaluatedPoseCount = trace0.evaluatedPoseCount + trace180.evaluatedPoseCount;
+                const SearchRoiTrace& bestTrace = trace0.bestScore >= trace180.bestScore ? trace0 : trace180;
+                contourDebug.bestScore = bestTrace.bestScore;
+                contourDebug.bestCenterL3 = bestTrace.bestCenter;
+                contourDebug.bestAngleDeg = bestTrace.bestAngleDeg;
+                contourDebug.fullAngleAtCenterBestScore = bestTrace.bestScore;
+                contourDebug.fullAngleAtCenterBestAngleDeg = bestTrace.bestAngleDeg;
             }
         } else {
             contourDebug.searchMode = "roi_360";
@@ -973,25 +1035,13 @@ PyramidShapeMatchResult PyramidShapeMatcher::match(const TemplateModel& template
             item.level1PeakCount = countForContour(counts, item.contourId);
         }
     }
-    stageTimer.restart();
-    buildLevelResponses(levels[0], params, options, 0);
-    peaks = refinePeaksToLevel(peaks,
-                               levels[1],
-                               levels[0],
-                               templatesL0,
-                               options.level0AngleStepDeg,
-                               kLevel0RefineAngleRangeDeg,
-                               options.refineRadius,
-                               options.maxTrackedPeaksPerLevel,
-                               options.minScore);
-    releaseLevelResponses(levels[0]);
-    result.profile.refineLevel0Ms = elapsedMsSince(stageTimer);
+    result.profile.refineLevel0Ms = 0.0;
     result.profile.level0PeakCount = static_cast<int>(peaks.size());
 
     std::vector<PyramidShapeMatchPose> poses;
     poses.reserve(peaks.size());
     for (const Peak& peak : peaks) {
-        const cv::Point2f center0 = Geometry::mapPoint(peak.center, levels[0].toLevel0);
+        const cv::Point2f center0 = Geometry::mapPoint(peak.center, levels[1].toLevel0);
         Pose2D pose;
         pose.x = center0.x;
         pose.y = center0.y;
