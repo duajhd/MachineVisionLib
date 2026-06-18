@@ -17,6 +17,7 @@
 #include <QPolygonF>
 #include <QSGFlatColorMaterial>
 #include <QSGGeometryNode>
+#include <QSGRenderNode>
 #include <QSGSimpleTextureNode>
 #include <QSGTexture>
 #include <QQuickWindow>
@@ -24,6 +25,8 @@
 #include <QUrl>
 #include <QVariantMap>
 #include <QWheelEvent>
+#include <rhi/qshader.h>
+#include <rhi/qrhi.h>
 
 #include <algorithm>
 #include <cstring>
@@ -60,13 +63,316 @@ bool isFiniteRect(const QRectF& rect)
         && isFiniteValue(rect.height());
 }
 
+class Gray8RhiImageNode final : public QSGRenderNode
+{
+public:
+    explicit Gray8RhiImageNode(QQuickWindow* window)
+        : m_window(window)
+    {
+        loadShaders();
+    }
+
+    ~Gray8RhiImageNode() override
+    {
+        releaseResources();
+    }
+
+    void setFrame(QByteArray pixels, const QSize& size, int stride)
+    {
+        if (pixels.isEmpty() || size.isEmpty() || stride < size.width()) {
+            clearFrame();
+            return;
+        }
+
+        m_pixels = std::move(pixels);
+        m_externalOwner.reset();
+        m_pixelData = reinterpret_cast<const uchar*>(m_pixels.constData());
+        m_pixelByteSize = m_pixels.size();
+        const bool textureGeometryChanged = m_textureSize != size;
+        m_imageSize = size;
+        m_stride = stride;
+        m_textureDirty = textureGeometryChanged;
+        m_uploadDirty = true;
+        markDirty(QSGNode::DirtyMaterial);
+    }
+
+    void setSharedFrame(const uchar* data, qsizetype byteSize, std::shared_ptr<const void> owner, const QSize& size, int stride)
+    {
+        if (!data || byteSize <= 0 || !owner || size.isEmpty() || stride < size.width()) {
+            clearFrame();
+            return;
+        }
+
+        m_pixels.clear();
+        m_pixels.squeeze();
+        m_externalOwner = std::move(owner);
+        m_pixelData = data;
+        m_pixelByteSize = byteSize;
+        const bool textureGeometryChanged = m_textureSize != size;
+        m_imageSize = size;
+        m_stride = stride;
+        m_textureDirty = textureGeometryChanged;
+        m_uploadDirty = true;
+        markDirty(QSGNode::DirtyMaterial);
+    }
+
+    void setImageRect(const QRectF& rect)
+    {
+        if (m_rect == rect) {
+            return;
+        }
+        m_rect = rect;
+        m_verticesDirty = true;
+        markDirty(QSGNode::DirtyGeometry);
+    }
+
+    QRectF rect() const override
+    {
+        return m_rect;
+    }
+
+    RenderingFlags flags() const override
+    {
+        return QSGRenderNode::NoExternalRendering | QSGRenderNode::OpaqueRendering;
+    }
+
+    StateFlags changedStates() const override
+    {
+        return QSGRenderNode::ViewportState;
+    }
+
+    void releaseResources() override
+    {
+        const bool hadResources = m_texture || m_pipeline || m_resourceBindings || m_sampler || m_vertexBuffer || m_uniformBuffer;
+        m_pipeline.reset();
+        m_resourceBindings.reset();
+        m_sampler.reset();
+        m_texture.reset();
+        m_vertexBuffer.reset();
+        m_uniformBuffer.reset();
+        if (hadResources) {
+            m_textureSize = QSize();
+        }
+    }
+
+    void prepare() override
+    {
+        if (!m_window || !m_window->rhi() || m_imageSize.isEmpty() || m_rect.isEmpty() || m_shaders.size() != 2) {
+            return;
+        }
+
+        QRhi* rhi = m_window->rhi();
+        if (!rhi->isTextureFormatSupported(QRhiTexture::R8)) {
+            return;
+        }
+
+        QRhiResourceUpdateBatch* resourceUpdates = rhi->nextResourceUpdateBatch();
+
+        const bool rebuildTexture = m_textureDirty || !m_texture;
+        if (rebuildTexture) {
+            m_pipeline.reset();
+            m_resourceBindings.reset();
+            m_texture.reset();
+            m_texture.reset(rhi->newTexture(QRhiTexture::R8, m_imageSize, 1));
+            if (!m_texture || !m_texture->create()) {
+                m_texture.reset();
+                delete resourceUpdates;
+                return;
+            }
+            m_textureSize = m_imageSize;
+            m_textureDirty = false;
+        }
+
+        if (m_uploadDirty && m_texture && m_pixelData && m_pixelByteSize > 0) {
+            QRhiTextureSubresourceUploadDescription subresource(m_pixelData, static_cast<quint32>(m_pixelByteSize));
+            subresource.setDataStride(static_cast<quint32>(m_stride));
+            subresource.setSourceSize(m_imageSize);
+            resourceUpdates->uploadTexture(m_texture.get(), QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, subresource)));
+            m_uploadDirty = false;
+        }
+
+        if (!m_sampler) {
+            m_sampler.reset(rhi->newSampler(QRhiSampler::Linear,
+                                            QRhiSampler::Linear,
+                                            QRhiSampler::None,
+                                            QRhiSampler::ClampToEdge,
+                                            QRhiSampler::ClampToEdge));
+            if (!m_sampler || !m_sampler->create()) {
+                m_sampler.reset();
+                delete resourceUpdates;
+                return;
+            }
+        }
+
+        if (!m_vertexBuffer) {
+            m_vertexBuffer.reset(rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer, sizeof(Vertex) * 4));
+            if (!m_vertexBuffer || !m_vertexBuffer->create()) {
+                m_vertexBuffer.reset();
+                delete resourceUpdates;
+                return;
+            }
+            m_verticesDirty = true;
+        }
+
+        if (m_verticesDirty && m_vertexBuffer) {
+            const Vertex vertices[4] = {
+                { static_cast<float>(m_rect.left()),  static_cast<float>(m_rect.top()),    0.0f, 0.0f },
+                { static_cast<float>(m_rect.right()), static_cast<float>(m_rect.top()),    1.0f, 0.0f },
+                { static_cast<float>(m_rect.left()),  static_cast<float>(m_rect.bottom()), 0.0f, 1.0f },
+                { static_cast<float>(m_rect.right()), static_cast<float>(m_rect.bottom()), 1.0f, 1.0f }
+            };
+            resourceUpdates->updateDynamicBuffer(m_vertexBuffer.get(), 0, sizeof(vertices), vertices);
+            m_verticesDirty = false;
+        }
+
+        if (!m_uniformBuffer) {
+            m_uniformBuffer.reset(rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, 68));
+            if (!m_uniformBuffer || !m_uniformBuffer->create()) {
+                m_uniformBuffer.reset();
+                delete resourceUpdates;
+                return;
+            }
+        }
+
+        if (!m_resourceBindings && m_uniformBuffer && m_texture && m_sampler) {
+            m_resourceBindings.reset(rhi->newShaderResourceBindings());
+            m_resourceBindings->setBindings({
+                QRhiShaderResourceBinding::uniformBuffer(0,
+                                                         QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage,
+                                                         m_uniformBuffer.get()),
+                QRhiShaderResourceBinding::sampledTexture(1,
+                                                          QRhiShaderResourceBinding::FragmentStage,
+                                                          m_texture.get(),
+                                                          m_sampler.get())
+            });
+            if (!m_resourceBindings->create()) {
+                m_resourceBindings.reset();
+                delete resourceUpdates;
+                return;
+            }
+        }
+
+        if (!m_pipeline && m_resourceBindings) {
+            m_pipeline.reset(rhi->newGraphicsPipeline());
+            m_pipeline->setTopology(QRhiGraphicsPipeline::TriangleStrip);
+            m_pipeline->setCullMode(QRhiGraphicsPipeline::None);
+            m_pipeline->setDepthTest(false);
+            m_pipeline->setShaderResourceBindings(m_resourceBindings.get());
+            m_pipeline->setShaderStages(m_shaders.cbegin(), m_shaders.cend());
+
+            QRhiVertexInputLayout inputLayout;
+            inputLayout.setBindings({ { sizeof(Vertex) } });
+            inputLayout.setAttributes({
+                { 0, 0, QRhiVertexInputAttribute::Float2, offsetof(Vertex, x) },
+                { 0, 1, QRhiVertexInputAttribute::Float2, offsetof(Vertex, u) }
+            });
+            m_pipeline->setVertexInputLayout(inputLayout);
+            m_pipeline->setRenderPassDescriptor(renderTarget()->renderPassDescriptor());
+            if (!m_pipeline->create()) {
+                m_pipeline.reset();
+                delete resourceUpdates;
+                return;
+            }
+        }
+
+        if (m_uniformBuffer) {
+            const QMatrix4x4 mvp = *projectionMatrix() * *matrix();
+            const float opacity = static_cast<float>(inheritedOpacity());
+            resourceUpdates->updateDynamicBuffer(m_uniformBuffer.get(), 0, 64, mvp.constData());
+            resourceUpdates->updateDynamicBuffer(m_uniformBuffer.get(), 64, 4, &opacity);
+        }
+
+        commandBuffer()->resourceUpdate(resourceUpdates);
+        clearUploadSource();
+    }
+
+    void render(const RenderState*) override
+    {
+        if (!m_pipeline || !m_resourceBindings || !m_vertexBuffer) {
+            return;
+        }
+
+        QRhiCommandBuffer* cb = commandBuffer();
+        cb->setGraphicsPipeline(m_pipeline.get());
+        const QSize renderTargetSize = renderTarget()->pixelSize();
+        cb->setViewport(QRhiViewport(0, 0, renderTargetSize.width(), renderTargetSize.height()));
+        cb->setShaderResources(m_resourceBindings.get());
+        QRhiCommandBuffer::VertexInput vertexBindings[] = { { m_vertexBuffer.get(), 0 } };
+        cb->setVertexInput(0, 1, vertexBindings);
+        cb->draw(4);
+    }
+
+private:
+    struct Vertex
+    {
+        float x;
+        float y;
+        float u;
+        float v;
+    };
+
+    void clearFrame()
+    {
+        clearUploadSource();
+        m_imageSize = QSize();
+        m_stride = 0;
+        m_textureDirty = true;
+        m_uploadDirty = false;
+        m_textureSize = QSize();
+        releaseResources();
+        markDirty(QSGNode::DirtyMaterial);
+    }
+
+    void clearUploadSource()
+    {
+        m_pixels.clear();
+        m_pixels.squeeze();
+        m_externalOwner.reset();
+        m_pixelData = nullptr;
+        m_pixelByteSize = 0;
+    }
+
+    void loadShaders()
+    {
+        QFile file(QStringLiteral(":/VisionDisplay/shaders/gray8rhiimage.vert.qsb"));
+        if (file.open(QFile::ReadOnly)) {
+            m_shaders.append(QRhiShaderStage(QRhiShaderStage::Vertex, QShader::fromSerialized(file.readAll())));
+        }
+        file.close();
+        file.setFileName(QStringLiteral(":/VisionDisplay/shaders/gray8rhiimage.frag.qsb"));
+        if (file.open(QFile::ReadOnly)) {
+            m_shaders.append(QRhiShaderStage(QRhiShaderStage::Fragment, QShader::fromSerialized(file.readAll())));
+        }
+    }
+
+    QQuickWindow* m_window = nullptr;
+    QByteArray m_pixels;
+    std::shared_ptr<const void> m_externalOwner;
+    const uchar* m_pixelData = nullptr;
+    qsizetype m_pixelByteSize = 0;
+    QSize m_imageSize;
+    QRectF m_rect;
+    int m_stride = 0;
+    bool m_textureDirty = false;
+    bool m_uploadDirty = false;
+    bool m_verticesDirty = true;
+    QSize m_textureSize;
+
+    std::unique_ptr<QRhiTexture> m_texture;
+    std::unique_ptr<QRhiSampler> m_sampler;
+    std::unique_ptr<QRhiBuffer> m_vertexBuffer;
+    std::unique_ptr<QRhiBuffer> m_uniformBuffer;
+    std::unique_ptr<QRhiShaderResourceBindings> m_resourceBindings;
+    std::unique_ptr<QRhiGraphicsPipeline> m_pipeline;
+    QList<QRhiShaderStage> m_shaders;
+};
+
 class DisplayRootNode final : public QSGNode
 {
 public:
-    DisplayRootNode()
+    explicit DisplayRootNode(QQuickWindow* window)
     {
-        imageNode = new QSGSimpleTextureNode;
-        imageNode->setOwnsTexture(false);
+        imageNode = new Gray8RhiImageNode(window);
         overlayNode = new QSGNode;
         appendChildNode(imageNode);
         appendChildNode(overlayNode);
@@ -79,13 +385,10 @@ public:
             delete imageNode;
             imageNode = nullptr;
         }
-        delete imageTexture;
-        imageTexture = nullptr;
     }
 
-    QSGSimpleTextureNode* imageNode = nullptr;
+    Gray8RhiImageNode* imageNode = nullptr;
     QSGNode* overlayNode = nullptr;
-    QSGTexture* imageTexture = nullptr;
 };
 
 void clearChildNodes(QSGNode* node)
@@ -1113,6 +1416,16 @@ void VisionDisplayItem::setImage(const QImage& image)
     updateFrame(image);
 }
 
+void VisionDisplayItem::setGray8ImageData(const uchar* data, int width, int height, int stride)
+{
+    updateFrame(data, width, height, stride, static_cast<int>(PixelFormat::Gray8));
+}
+
+void VisionDisplayItem::setSharedGray8ImageData(const uchar* data, int width, int height, int stride, std::shared_ptr<const void> owner)
+{
+    updateSharedGray8Frame(data, width, height, stride, std::move(owner));
+}
+
 void VisionDisplayItem::clearImage()
 {
     if (thread() != QThread::currentThread()) {
@@ -1121,6 +1434,11 @@ void VisionDisplayItem::clearImage()
     }
 
     m_image = QImage();
+    m_pendingGray8Frame.clear();
+    m_pendingGray8Frame.squeeze();
+    m_pendingGray8Data = nullptr;
+    m_pendingGray8ByteSize = 0;
+    m_pendingGray8Owner.reset();
     m_imageSize = QSize();
     ++m_frameSequence;
     m_mapper.setImageSize(0, 0);
@@ -1167,6 +1485,25 @@ void VisionDisplayItem::updateFrame(const QImage& image)
 void VisionDisplayItem::updateFrame(const uchar* data, int width, int height, int stride, int pixelFormat)
 {
     FrameData frame = frameFromRaw(data, width, height, stride, static_cast<PixelFormat>(pixelFormat));
+    if (!frame.isValid()) {
+        return;
+    }
+
+    if (thread() != QThread::currentThread()) {
+        QMetaObject::invokeMethod(this,
+                                  [this, frame = std::move(frame)]() mutable {
+                                      applyFrame(std::move(frame));
+                                  },
+                                  Qt::QueuedConnection);
+        return;
+    }
+
+    applyFrame(std::move(frame));
+}
+
+void VisionDisplayItem::updateSharedGray8Frame(const uchar* data, int width, int height, int stride, std::shared_ptr<const void> owner)
+{
+    FrameData frame = frameFromSharedGray8(data, width, height, stride, std::move(owner));
     if (!frame.isValid()) {
         return;
     }
@@ -2832,49 +3169,57 @@ QVariantMap VisionDisplayItem::editableCaliperGeometry(const QString& toolId) co
 
 QSGNode* VisionDisplayItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
 {
-    if (!window() || (m_image.isNull() && (!oldNode || m_imageSize.isEmpty()))) {
+    const bool hasPendingGrayFrame = !m_pendingGray8Frame.isEmpty()
+        && !m_imageSize.isEmpty()
+        && m_pendingGray8Stride >= m_imageSize.width();
+    const bool hasPendingSharedGrayFrame = m_pendingGray8Data
+        && m_pendingGray8ByteSize > 0
+        && m_pendingGray8Owner
+        && !m_imageSize.isEmpty()
+        && m_pendingGray8Stride >= m_imageSize.width();
+    const bool hasImageFrame = !m_image.isNull();
+    if (!window() || (!hasImageFrame && !hasPendingGrayFrame && !hasPendingSharedGrayFrame && (!oldNode || m_imageSize.isEmpty()))) {
         delete oldNode;
         return nullptr;
     }
 
     auto* rootNode = static_cast<DisplayRootNode*>(oldNode);
     if (!rootNode) {
-        rootNode = new DisplayRootNode;
+        rootNode = new DisplayRootNode(window());
         m_textureDirty = true;
         m_overlayDirty = true;
     }
 
-    if ((m_textureDirty || !rootNode->imageTexture) && !m_image.isNull()) {
-        QSGTexture* oldTexture = rootNode->imageTexture;
-        QSGTexture* placeholderTexture = nullptr;
-        if (oldTexture) {
-            QImage placeholderImage(1, 1, QImage::Format_RGBA8888_Premultiplied);
-            placeholderImage.fill(Qt::transparent);
-            placeholderTexture = window()->createTextureFromImage(placeholderImage);
-            if (placeholderTexture) {
-                rootNode->imageNode->setTexture(placeholderTexture);
-                rootNode->imageTexture = placeholderTexture;
-                delete oldTexture;
-                oldTexture = nullptr;
-            }
+    if (m_textureDirty && (hasImageFrame || hasPendingGrayFrame || hasPendingSharedGrayFrame)) {
+        if (hasPendingSharedGrayFrame) {
+            rootNode->imageNode->setSharedFrame(m_pendingGray8Data,
+                                                m_pendingGray8ByteSize,
+                                                std::move(m_pendingGray8Owner),
+                                                m_imageSize,
+                                                m_pendingGray8Stride);
+        } else if (hasPendingGrayFrame) {
+            rootNode->imageNode->setFrame(std::move(m_pendingGray8Frame), m_imageSize, m_pendingGray8Stride);
+        } else if (!m_image.isNull()) {
+            QImage grayImage = m_image.convertToFormat(QImage::Format_Grayscale8);
+            QByteArray pixels;
+            pixels.resize(grayImage.sizeInBytes());
+            std::memcpy(pixels.data(), grayImage.constBits(), static_cast<size_t>(grayImage.sizeInBytes()));
+            rootNode->imageNode->setFrame(std::move(pixels), grayImage.size(), grayImage.bytesPerLine());
         }
-
-        QSGTexture* texture = window()->createTextureFromImage(m_image);
-        if (!texture) {
-            return rootNode;
-        }
-        texture->setFiltering(QSGTexture::Linear);
-        rootNode->imageTexture = texture;
-        rootNode->imageNode->setTexture(texture);
-        delete placeholderTexture;
-        delete oldTexture;
+        rootNode->imageNode->setImageRect(imageViewRect());
         m_textureDirty = false;
+        m_pendingGray8Frame.clear();
+        m_pendingGray8Frame.squeeze();
+        m_pendingGray8Data = nullptr;
+        m_pendingGray8ByteSize = 0;
+        m_pendingGray8Owner.reset();
+        m_pendingGray8Stride = 0;
         if (!m_retainCpuImage) {
             m_image = QImage();
         }
     }
 
-    rootNode->imageNode->setRect(imageViewRect());
+    rootNode->imageNode->setImageRect(imageViewRect());
 
     if (!m_overlayDirty) {
         return rootNode;
@@ -4084,7 +4429,12 @@ void VisionDisplayItem::applyFrame(FrameData frame)
 
     const QSize oldSize = m_imageSize;
     m_image = std::move(frame.image);
-    m_imageSize = m_image.size();
+    m_pendingGray8Frame = std::move(frame.gray8);
+    m_pendingGray8Data = frame.gray8Data;
+    m_pendingGray8ByteSize = frame.gray8ByteSize;
+    m_pendingGray8Owner = std::move(frame.gray8Owner);
+    m_pendingGray8Stride = frame.gray8Stride;
+    m_imageSize = !m_image.isNull() ? m_image.size() : frame.imageSize;
     ++m_frameSequence;
     m_mapper.setImageSize(m_imageSize.width(), m_imageSize.height());
     m_textureDirty = true;
@@ -4120,6 +4470,33 @@ FrameData VisionDisplayItem::frameFromImage(const QImage& image)
     return frame;
 }
 
+FrameData VisionDisplayItem::frameFromSharedGray8(const uchar* data, int width, int height, int stride, std::shared_ptr<const void> owner)
+{
+    FrameData frame;
+    if (!data || width <= 0 || height <= 0 || !owner) {
+        return frame;
+    }
+    if (stride <= 0) {
+        stride = width;
+    }
+    if (stride < width) {
+        return frame;
+    }
+
+    const qsizetype byteSize = static_cast<qsizetype>(stride) * static_cast<qsizetype>(height - 1)
+        + static_cast<qsizetype>(width);
+    if (byteSize <= 0) {
+        return frame;
+    }
+
+    frame.gray8Data = data;
+    frame.gray8ByteSize = byteSize;
+    frame.gray8Owner = std::move(owner);
+    frame.imageSize = QSize(width, height);
+    frame.gray8Stride = stride;
+    return frame;
+}
+
 FrameData VisionDisplayItem::frameFromRaw(const uchar* data, int width, int height, int stride, PixelFormat pixelFormat)
 {
     FrameData frame;
@@ -4144,11 +4521,18 @@ FrameData VisionDisplayItem::frameFromRaw(const uchar* data, int width, int heig
     }
 
     if (pixelFormat == PixelFormat::Gray8) {
-        QImage image(width, height, QImage::Format_Grayscale8);
-        for (int y = 0; y < height; ++y) {
-            std::memcpy(image.scanLine(y), data + y * stride, static_cast<size_t>(width));
+        QByteArray pixels;
+        pixels.resize(height * width);
+        if (stride == width) {
+            std::memcpy(pixels.data(), data, static_cast<size_t>(height) * static_cast<size_t>(width));
+        } else {
+            for (int y = 0; y < height; ++y) {
+                std::memcpy(pixels.data() + y * width, data + y * stride, static_cast<size_t>(width));
+            }
         }
-        frame.image = std::move(image);
+        frame.gray8 = std::move(pixels);
+        frame.imageSize = QSize(width, height);
+        frame.gray8Stride = width;
         return frame;
     }
 

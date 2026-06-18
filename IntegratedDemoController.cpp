@@ -25,6 +25,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QImageReader>
@@ -46,10 +47,12 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <random>
 #include <QStringList>
 #include <utility>
 
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 namespace {
@@ -78,6 +81,7 @@ constexpr char shapeMatchToolId[] = "ShapeMatch_1";
 constexpr char shapeMatchV2ToolId[] = "ShapeMatchV2_1";
 constexpr double pyramidLevel3StrongEdgeLowScale = 1.5;
 constexpr double pyramidLevel3StrongEdgeHighScale = 1.5;
+
 constexpr double pyramidLevel3SimilarSideRatioMin = 0.75;
 constexpr double pyramidLevel3SimilarSideRatioMax = 1.35;
 
@@ -4099,6 +4103,119 @@ QString IntegratedDemoController::status() const
     return m_status;
 }
 
+bool IntegratedDemoController::hasCurrentImage() const
+{
+    return !m_grayImage.empty();
+}
+
+int IntegratedDemoController::currentImageWidth() const
+{
+    return m_grayImage.cols;
+}
+
+int IntegratedDemoController::currentImageHeight() const
+{
+    return m_grayImage.rows;
+}
+
+QSize IntegratedDemoController::currentImageSize() const
+{
+    return QSize(currentImageWidth(), currentImageHeight());
+}
+
+QImage IntegratedDemoController::currentImageView() const
+{
+    if (m_grayImage.empty() || m_grayImage.type() != CV_8UC1) {
+        return {};
+    }
+    return QImage(m_grayImage.data,
+                  m_grayImage.cols,
+                  m_grayImage.rows,
+                  static_cast<int>(m_grayImage.step),
+                  QImage::Format_Grayscale8);
+}
+
+void IntegratedDemoController::setCurrentImage(const QImage& image)
+{
+    copyToReusableGrayImage(grayQImageToMat(image));
+}
+
+void IntegratedDemoController::setCurrentImage(const cv::Mat& gray)
+{
+    if (gray.empty()) {
+        m_grayImage.release();
+        return;
+    }
+    copyToReusableGrayImage(gray);
+}
+
+bool IntegratedDemoController::ensureGrayImageStorage(int width, int height)
+{
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+
+    const bool hasEnoughStorage = !m_grayImageStorage.empty()
+        && m_grayImageStorage.type() == CV_8UC1
+        && m_grayImageStorage.cols >= width
+        && m_grayImageStorage.rows >= height
+        && m_grayImageStorage.step >= static_cast<size_t>(width);
+    if (hasEnoughStorage) {
+        return true;
+    }
+
+    m_grayImageStorage.create(height, width, CV_8UC1);
+    return !m_grayImageStorage.empty()
+        && m_grayImageStorage.cols >= width
+        && m_grayImageStorage.rows >= height;
+}
+
+void IntegratedDemoController::assignGrayImageFromStorage(int width, int height)
+{
+    if (m_grayImageStorage.empty() || width <= 0 || height <= 0) {
+        m_grayImage.release();
+        return;
+    }
+    m_grayImage = cv::Mat(height,
+                          width,
+                          CV_8UC1,
+                          m_grayImageStorage.data,
+                          m_grayImageStorage.step);
+}
+
+bool IntegratedDemoController::copyToReusableGrayImage(const cv::Mat& gray)
+{
+    if (gray.empty()) {
+        m_grayImage.release();
+        return false;
+    }
+    if (!ensureGrayImageStorage(gray.cols, gray.rows)) {
+        m_grayImage.release();
+        return false;
+    }
+
+    assignGrayImageFromStorage(gray.cols, gray.rows);
+    if (gray.type() == CV_8UC1) {
+        gray.copyTo(m_grayImage);
+    } else {
+        gray.convertTo(m_grayImage, CV_8U);
+    }
+    return true;
+}
+
+void IntegratedDemoController::updateDisplayImage()
+{
+    if (!m_display || m_grayImage.empty()) {
+        return;
+    }
+    auto owner = std::make_shared<cv::Mat>(m_grayImage);
+    m_display->setSharedGray8ImageData(m_grayImage.data,
+                                       m_grayImage.cols,
+                                       m_grayImage.rows,
+                                       static_cast<int>(m_grayImage.step),
+                                       std::static_pointer_cast<const void>(owner));
+}
+
 void IntegratedDemoController::bindDisplay(QObject* displayObject)
 {
     m_display = qobject_cast<VisionDisplay::VisionDisplayItem*>(displayObject);
@@ -4107,7 +4224,7 @@ void IntegratedDemoController::bindDisplay(QObject* displayObject)
 
 void IntegratedDemoController::resetImage()
 {
-    m_image = createSyntheticImage();
+    setCurrentImage(createSyntheticImage());
     m_imageKind = DemoImageKind::CircleSynthetic;
     m_shapeTemplateModel.clear();
     m_shapeTemplateRoi = QRect();
@@ -4117,7 +4234,7 @@ void IntegratedDemoController::resetImage()
     if (m_display) {
         m_display->setKeepViewTransformOnNewImage(false);
         m_display->setAutoFitOnNewImage(true);
-        m_display->setImage(m_image);
+        updateDisplayImage();
         m_display->fitToWindow();
         m_display->clearAllToolGraphics();
         m_display->resetModelRoi();
@@ -4137,12 +4254,12 @@ void IntegratedDemoController::resetEllipseImage()
         return;
     }
 
-    m_image = createEllipseImage();
+    setCurrentImage(createEllipseImage());
     m_imageKind = DemoImageKind::EllipseSynthetic;
     m_findGroundTruth.clear();
     m_display->setKeepViewTransformOnNewImage(false);
     m_display->setAutoFitOnNewImage(true);
-    m_display->setImage(m_image);
+    updateDisplayImage();
     m_display->fitToWindow();
     m_display->clearAllToolGraphics();
     setStatus(QStringLiteral("Synthetic ellipse image generated"));
@@ -4155,12 +4272,12 @@ void IntegratedDemoController::generateCircleTestImage()
         return;
     }
 
-    m_image = createCircleRegressionImage();
+    setCurrentImage(createCircleRegressionImage());
     m_imageKind = DemoImageKind::CircleSynthetic;
     m_findGroundTruth.clear();
     m_display->setKeepViewTransformOnNewImage(false);
     m_display->setAutoFitOnNewImage(true);
-    m_display->setImage(m_image);
+    updateDisplayImage();
     m_display->fitToWindow();
     m_display->clearAllToolGraphics();
     m_circleDiagnostics.clear();
@@ -4170,20 +4287,63 @@ void IntegratedDemoController::generateCircleTestImage()
 bool IntegratedDemoController::loadImage(const QString& pathOrUrl)
 {
     const QString path = localFilePath(pathOrUrl);
-    QImageReader reader(path);
-    reader.setAutoTransform(true);
-    QImage image = reader.read();
-    if (image.isNull()) {
-        setStatus(QStringLiteral("Load image failed: %1").arg(reader.errorString()));
+
+    uchar* previousData = m_grayImage.data;
+    const int previousRows = m_grayImage.rows;
+    const int previousCols = m_grayImage.cols;
+
+    const QSize incomingImageSize = QImageReader(path).size();
+    const bool sizeWillChange = incomingImageSize.isValid()
+        && previousData
+        && incomingImageSize != QSize(previousCols, previousRows);
+    if (sizeWillChange) {
+        if (m_display) {
+            m_display->clearImage();
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
+        }
+        m_grayImage.release();
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
+    }
+
+    cv::Mat decoded;
+    {
+        QFile file(path);
+        if (!file.open(QFile::ReadOnly)) {
+            setStatus(QStringLiteral("Load image failed: %1").arg(file.errorString()));
+            return false;
+        }
+
+        QByteArray encoded = file.readAll();
+        file.close();
+        if (encoded.isEmpty()) {
+            setStatus(QStringLiteral("Load image failed: empty file"));
+            return false;
+        }
+
+        const cv::Mat encodedView(1,
+                                  static_cast<int>(encoded.size()),
+                                  CV_8UC1,
+                                  const_cast<char*>(encoded.constData()));
+        decoded = cv::imdecode(encodedView, cv::IMREAD_UNCHANGED);
+        encoded.clear();
+        encoded.squeeze();
+    }
+
+    if (decoded.empty()) {
+        setStatus(QStringLiteral("Load image failed: unsupported or corrupted image"));
         return false;
     }
 
-    if (!isDirectGray8Image(image)) {
+    if (decoded.type() != CV_8UC1) {
+        m_grayImage.release();
         setStatus(QStringLiteral("Load image failed: image must be 8-bit grayscale"));
         return false;
     }
+    if (!copyToReusableGrayImage(decoded)) {
+        setStatus(QStringLiteral("Load image failed: unable to allocate reusable image buffer"));
+        return false;
+    }
 
-    m_image = image;
     m_imageKind = DemoImageKind::External;
     const bool keepLoadedGroundTruth = m_shapeGroundTruth.valid
         && QFileInfo(m_shapeGroundTruth.imagePath).fileName().compare(QFileInfo(path).fileName(), Qt::CaseInsensitive) == 0;
@@ -4205,7 +4365,7 @@ bool IntegratedDemoController::loadImage(const QString& pathOrUrl)
     if (m_display) {
         m_display->setKeepViewTransformOnNewImage(false);
         m_display->setAutoFitOnNewImage(true);
-        m_display->setImage(m_image);
+        updateDisplayImage();
         m_display->fitToWindow();
         m_display->clearAllToolGraphics();
         m_display->resetModelRoi();
@@ -4214,7 +4374,7 @@ bool IntegratedDemoController::loadImage(const QString& pathOrUrl)
                                                   m_shapeGroundTruth.trainingRoi.y(),
                                                   m_shapeGroundTruth.trainingRoi.width(),
                                                   m_shapeGroundTruth.trainingRoi.height(),
-                                                  m_image.size());
+                                                  currentImageSize());
             if (roi.width() >= 16 && roi.height() >= 16) {
                 m_display->setModelRoi(QRectF(roi));
             }
@@ -4225,14 +4385,14 @@ bool IntegratedDemoController::loadImage(const QString& pathOrUrl)
     }
     setStatus(QStringLiteral("Loaded %1 (%2x%3)")
                   .arg(displayNameFromPath(path))
-                  .arg(m_image.width())
-                  .arg(m_image.height()));
+                  .arg(currentImageWidth())
+                  .arg(currentImageHeight()));
     return true;
 }
 
 void IntegratedDemoController::createFindCircleCalipers()
 {
-    if (!m_display || m_image.isNull()) {
+    if (!m_display || !hasCurrentImage()) {
         setStatus(QStringLiteral("Load an image first"));
         return;
     }
@@ -4244,9 +4404,9 @@ void IntegratedDemoController::createFindCircleCalipers()
     }
 
     m_display->createEditableCircleCalipers(QString::fromLatin1(findCircleCalipersToolId),
-                                            m_image.width() * 0.5,
-                                            m_image.height() * 0.5,
-                                            std::min(m_image.width(), m_image.height()) * 0.25,
+                                            currentImageWidth() * 0.5,
+                                            currentImageHeight() * 0.5,
+                                            std::min(currentImageWidth(), currentImageHeight()) * 0.25,
                                             48.0,
                                             220.0,
                                             48);
@@ -4255,7 +4415,7 @@ void IntegratedDemoController::createFindCircleCalipers()
 
 void IntegratedDemoController::runCaliper()
 {
-    if (!m_display || m_image.isNull()) {
+    if (!m_display || !hasCurrentImage()) {
         setStatus(QStringLiteral("Display or image not ready"));
         return;
     }
@@ -4278,7 +4438,7 @@ void IntegratedDemoController::runCaliper()
 
     VisionTools::CaliperTool tool;
     tool.setParams(params);
-    const VisionTools::CaliperResult result = tool.run(VisionTools::ImageView(m_image), region);
+    const VisionTools::CaliperResult result = tool.run(VisionTools::ImageView(currentImageView()), region);
 
     ToolResultDisplayAdapter::showCaliper(m_display, QStringLiteral("Caliper_1"), region, result);
     setStatus(QStringLiteral("Caliper_1 %1 candidates=%2")
@@ -4298,7 +4458,7 @@ void IntegratedDemoController::runFindLineWithParams(int polarity,
                                                      double projectionWidth,
                                                      double searchLength)
 {
-    if (!m_display || m_image.isNull()) {
+    if (!m_display || !hasCurrentImage()) {
         setStatus(QStringLiteral("Display or image not ready"));
         return;
     }
@@ -4357,17 +4517,18 @@ void IntegratedDemoController::runFindLineWithParams(int polarity,
 
     VisionTools::FindLineTool tool;
     tool.setParams(params);
-    const VisionTools::FindLineResult result = tool.run(VisionTools::ImageView(m_image), region);
+    const VisionTools::FindLineResult result = tool.run(VisionTools::ImageView(currentImageView()), region);
     const QString imageKind = m_imageKind == DemoImageKind::CircleSynthetic
         ? QStringLiteral("CircleSynthetic")
         : (m_imageKind == DemoImageKind::EllipseSynthetic ? QStringLiteral("EllipseSynthetic") : QStringLiteral("External"));
     QString reportPath;
     QString reportError;
-    const bool reportSaved = saveFindLineReport(result, params, m_image, imageKind, &reportPath, &reportError);
+    const QImage imageView = currentImageView();
+    const bool reportSaved = saveFindLineReport(result, params, imageView, imageKind, &reportPath, &reportError);
     QString gtReportPath;
     QString gtReportError;
     const bool gtReportSaved = m_findGroundTruth.valid
-        && saveFindLineGtCompareReport(m_findGroundTruth, result, m_image, &gtReportPath, &gtReportError);
+        && saveFindLineGtCompareReport(m_findGroundTruth, result, imageView, &gtReportPath, &gtReportError);
     m_findLineDiagnostics = formatFindLineDiagnostics(result);
     m_findLineDiagnostics += QStringLiteral("\npolarity=%1\nsearchDirection=%2")
                                  .arg(edgePolarityName(params.caliperParams.polarity),
@@ -4401,7 +4562,7 @@ QString IntegratedDemoController::runFindLineStabilityTest(int polarity,
                                                            double projectionWidth,
                                                            double searchLength)
 {
-    if (!m_display || m_image.isNull()) {
+    if (!m_display || !hasCurrentImage()) {
         m_findLineDiagnostics = QStringLiteral("Display or image not ready");
         setStatus(m_findLineDiagnostics);
         return m_findLineDiagnostics;
@@ -4466,7 +4627,7 @@ QString IntegratedDemoController::runFindLineStabilityTest(int polarity,
     VisionTools::FindLineResult lastResult;
     lines << QStringLiteral("FindLine Stability Test");
     for (int i = 0; i < 20; ++i) {
-        lastResult = tool.run(VisionTools::ImageView(m_image), region);
+        lastResult = tool.run(VisionTools::ImageView(currentImageView()), region);
         if (lastResult.ok) {
             ++okCount;
         }
@@ -4507,7 +4668,7 @@ void IntegratedDemoController::runFindCircleWithParams(int polarity,
                                                        double projectionWidth,
                                                        double searchLength)
 {
-    if (!m_display || m_image.isNull()) {
+    if (!m_display || !hasCurrentImage()) {
         setStatus(QStringLiteral("Display or image not ready"));
         return;
     }
@@ -4604,7 +4765,7 @@ void IntegratedDemoController::runFindCircleWithParams(int polarity,
 
             VisionTools::FindCircleTool tool;
             tool.setParams(params);
-            VisionTools::FindCircleResult circleResult = tool.run(VisionTools::ImageView(m_image), circleRegion);
+            VisionTools::FindCircleResult circleResult = tool.run(VisionTools::ImageView(currentImageView()), circleRegion);
             if (circleResult.ok) {
                 ++okCount;
             }
@@ -4620,10 +4781,11 @@ void IntegratedDemoController::runFindCircleWithParams(int polarity,
             gtResults.push_back({circle, std::move(circleResult)});
         }
 
-        const bool reportSaved = saveFindCircleMultiRunReport(m_findGroundTruth, gtResults, params, m_image, imageKind, &reportPath, &reportError);
+        const QImage imageView = currentImageView();
+        const bool reportSaved = saveFindCircleMultiRunReport(m_findGroundTruth, gtResults, params, imageView, imageKind, &reportPath, &reportError);
         QString gtReportPath;
         QString gtReportError;
-        const bool gtReportSaved = saveFindCircleGtCompareReport(m_findGroundTruth, gtResults, m_image, &gtReportPath, &gtReportError);
+        const bool gtReportSaved = saveFindCircleGtCompareReport(m_findGroundTruth, gtResults, imageView, &gtReportPath, &gtReportError);
         showFindCircleGroundTruth();
 
         m_findCircleDiagnostics = QStringLiteral("FindCircle ordinary multi-run circles=%1 ok=%2\n%3")
@@ -4647,17 +4809,18 @@ void IntegratedDemoController::runFindCircleWithParams(int polarity,
 
     VisionTools::FindCircleTool tool;
     tool.setParams(params);
-    const VisionTools::FindCircleResult result = tool.run(VisionTools::ImageView(m_image), region);
+    const VisionTools::FindCircleResult result = tool.run(VisionTools::ImageView(currentImageView()), region);
     const QString imageKind = m_imageKind == DemoImageKind::CircleSynthetic
         ? QStringLiteral("CircleSynthetic")
         : (m_imageKind == DemoImageKind::EllipseSynthetic ? QStringLiteral("EllipseSynthetic") : QStringLiteral("External"));
     QString reportPath;
     QString reportError;
-    const bool reportSaved = saveFindCircleReport(result, params, m_image, imageKind, &reportPath, &reportError);
+    const QImage imageView = currentImageView();
+    const bool reportSaved = saveFindCircleReport(result, params, imageView, imageKind, &reportPath, &reportError);
     QString gtReportPath;
     QString gtReportError;
     const bool gtReportSaved = m_findGroundTruth.valid
-        && saveFindCircleGtCompareReport(m_findGroundTruth, result, m_image, &gtReportPath, &gtReportError);
+        && saveFindCircleGtCompareReport(m_findGroundTruth, result, imageView, &gtReportPath, &gtReportError);
     m_findCircleDiagnostics = formatFindCircleDiagnostics(result);
     m_findCircleDiagnostics += QStringLiteral("\nexecutionMode=ordinary");
     m_findCircleDiagnostics += reportSaved
@@ -4703,7 +4866,7 @@ QString IntegratedDemoController::runFindCircleStabilityTest(int polarity,
                                                              double projectionWidth,
                                                              double searchLength)
 {
-    if (!m_display || m_image.isNull()) {
+    if (!m_display || !hasCurrentImage()) {
         m_findCircleDiagnostics = QStringLiteral("Display or image not ready");
         setStatus(m_findCircleDiagnostics);
         return m_findCircleDiagnostics;
@@ -4759,7 +4922,7 @@ QString IntegratedDemoController::runFindCircleStabilityTest(int polarity,
     VisionTools::FindCircleResult lastResult;
     lines << QStringLiteral("FindCircle Stability Test");
     for (int i = 0; i < 20; ++i) {
-        lastResult = tool.run(VisionTools::ImageView(m_image), region);
+        lastResult = tool.run(VisionTools::ImageView(currentImageView()), region);
         if (lastResult.ok) {
             ++okCount;
         }
@@ -4836,7 +4999,7 @@ QVariantMap IntegratedDemoController::runSingleCaliperDebug(double centerX,
     output.insert(QStringLiteral("caliperAngleDeg"), searchDirectionAngleDeg - 90.0);
     output.insert(QStringLiteral("searchDirectionAngleDeg"), searchDirectionAngleDeg);
 
-    if (m_image.isNull()) {
+    if (!hasCurrentImage()) {
         const QString status = QStringLiteral("Image not ready");
         output.insert(QStringLiteral("message"), status);
         output.insert(QStringLiteral("status"), status);
@@ -4881,7 +5044,7 @@ QVariantMap IntegratedDemoController::runSingleCaliperDebug(double centerX,
 
     VisionTools::CaliperTool tool;
     tool.setParams(params);
-    const VisionTools::CaliperResult result = tool.run(VisionTools::ImageView(m_image), region);
+    const VisionTools::CaliperResult result = tool.run(VisionTools::ImageView(currentImageView()), region);
 
     const double angleRad = region.angleDeg * pi / 180.0;
     const double dirX = std::cos(angleRad);
@@ -5154,14 +5317,14 @@ void IntegratedDemoController::runFindEllipseWithParams(int polarity,
     const FindGroundTruthItem* ellipseGt = findGtItemByType(m_findGroundTruth, QStringLiteral("ellipse"));
 
     if (!ellipseGt) {
-        m_image = createEllipseImage();
+        setCurrentImage(createEllipseImage());
         m_imageKind = DemoImageKind::EllipseSynthetic;
         m_display->setKeepViewTransformOnNewImage(false);
         m_display->setAutoFitOnNewImage(true);
-        m_display->setImage(m_image);
+        updateDisplayImage();
         m_display->fitToWindow();
         m_display->clearAllToolGraphics();
-    } else if (m_image.isNull()) {
+    } else if (!hasCurrentImage()) {
         setStatus(QStringLiteral("Load the GT image before running FindEllipse with GT"));
         return;
     }
@@ -5194,17 +5357,18 @@ void IntegratedDemoController::runFindEllipseWithParams(int polarity,
 
     VisionTools::FindEllipseTool tool;
     tool.setParams(params);
-    const VisionTools::FindEllipseResult result = tool.run(VisionTools::ImageView(m_image));
+    const VisionTools::FindEllipseResult result = tool.run(VisionTools::ImageView(currentImageView()));
     const QString imageKind = m_imageKind == DemoImageKind::CircleSynthetic
         ? QStringLiteral("CircleSynthetic")
         : (m_imageKind == DemoImageKind::EllipseSynthetic ? QStringLiteral("EllipseSynthetic") : QStringLiteral("External"));
     QString reportPath;
     QString reportError;
-    const bool reportSaved = saveFindEllipseReport(result, params, m_image, imageKind, robustName, &reportPath, &reportError);
+    const QImage imageView = currentImageView();
+    const bool reportSaved = saveFindEllipseReport(result, params, imageView, imageKind, robustName, &reportPath, &reportError);
     QString gtReportPath;
     QString gtReportError;
     const bool gtReportSaved = m_findGroundTruth.valid
-        && saveFindEllipseGtCompareReport(m_findGroundTruth, result, m_image, &gtReportPath, &gtReportError);
+        && saveFindEllipseGtCompareReport(m_findGroundTruth, result, imageView, &gtReportPath, &gtReportError);
 
     ToolResultDisplayAdapter::showFindEllipse(m_display, QStringLiteral("FindEllipse_1"), result);
     double minWeight = 1.0;
@@ -5279,7 +5443,7 @@ void IntegratedDemoController::clearFindEllipseGraphics()
 
 bool IntegratedDemoController::buildGrayTemplateFromCurrentImage(double x, double y, double width, double height)
 {
-    if (m_image.isNull()) {
+    if (!hasCurrentImage()) {
         m_grayMatchDiagnostics = QStringLiteral("GrayTemplate build failed: image not ready");
         setStatus(m_grayMatchDiagnostics);
         return false;
@@ -5290,8 +5454,8 @@ bool IntegratedDemoController::buildGrayTemplateFromCurrentImage(double x, doubl
                     static_cast<int>(std::round(width)),
                     static_cast<int>(std::round(height)));
     VisionTools::Matching::GrayMatcher matcher;
-    m_grayTemplate = matcher.buildTemplate(m_image, roi);
-    m_grayTemplateRoi = roi.normalized().intersected(QRect(0, 0, m_image.width(), m_image.height()));
+    m_grayTemplate = matcher.buildTemplate(currentImageView(), roi);
+    m_grayTemplateRoi = roi.normalized().intersected(QRect(0, 0, currentImageWidth(), currentImageHeight()));
 
     const bool ok = m_grayTemplate.isValid();
     QStringList lines;
@@ -5353,7 +5517,7 @@ QVariantMap IntegratedDemoController::runGrayMatch(double searchX,
                                                    bool enableSubpixelRefine)
 {
     QVariantMap output;
-    if (m_image.isNull()) {
+    if (!hasCurrentImage()) {
         m_grayMatchDiagnostics = QStringLiteral("GrayMatch failed: image not ready");
         setStatus(m_grayMatchDiagnostics);
         output.insert(QStringLiteral("ok"), false);
@@ -5381,7 +5545,7 @@ QVariantMap IntegratedDemoController::runGrayMatch(double searchX,
     params.enableSubpixelRefine = enableSubpixelRefine;
 
     VisionTools::Matching::GrayMatcher matcher;
-    const VisionTools::Matching::GrayMatchResult result = matcher.match(m_image, m_grayTemplate, params);
+    const VisionTools::Matching::GrayMatchResult result = matcher.match(currentImageView(), m_grayTemplate, params);
 
     QStringList lines;
     lines << QStringLiteral("GrayMatch");
@@ -5404,7 +5568,7 @@ QVariantMap IntegratedDemoController::runGrayMatch(double searchX,
     m_grayMatchDiagnostics = lines.join(QLatin1Char('\n'));
 
     if (m_display) {
-        const QRect searchRoi = params.searchRoi.normalized().intersected(QRect(0, 0, m_image.width(), m_image.height()));
+        const QRect searchRoi = params.searchRoi.normalized().intersected(QRect(0, 0, currentImageWidth(), currentImageHeight()));
         m_display->clearToolGraphics(QString::fromLatin1(grayMatchToolId));
         m_display->addToolRect(QString::fromLatin1(grayMatchToolId),
                                QStringLiteral("template_roi"),
@@ -5471,8 +5635,8 @@ QVariantMap IntegratedDemoController::runGrayTemplateMatch(double minScore,
 {
     return runGrayMatch(0.0,
                         0.0,
-                        static_cast<double>(m_image.width()),
-                        static_cast<double>(m_image.height()),
+                        static_cast<double>(currentImageWidth()),
+                        static_cast<double>(currentImageHeight()),
                         minScore,
                         stepX,
                         stepY,
@@ -5500,7 +5664,7 @@ void IntegratedDemoController::showEditableShapeTemplateRoi()
         setStatus(QStringLiteral("Display not ready"));
         return;
     }
-    if (m_image.isNull()) {
+    if (!hasCurrentImage()) {
         setStatus(QStringLiteral("Image not ready"));
         return;
     }
@@ -5538,20 +5702,20 @@ bool IntegratedDemoController::buildShapeTemplateFromCurrentImageWithParams(doub
 {
     using namespace VisionTools::Matching::ShapeMatch;
 
-    if (m_image.isNull()) {
+    if (!hasCurrentImage()) {
         m_shapeMatchDiagnostics = QStringLiteral("Shape template build failed: image not ready");
         setStatus(m_shapeMatchDiagnostics);
         return false;
     }
 
-    const QRect roi = normalizedImageRect(x, y, width, height, m_image.size());
+    const QRect roi = normalizedImageRect(x, y, width, height, currentImageSize());
     if (roi.width() < 16 || roi.height() < 16) {
         m_shapeMatchDiagnostics = QStringLiteral("Shape template build failed: ROI is too small");
         setStatus(m_shapeMatchDiagnostics);
         return false;
     }
 
-    const cv::Mat gray0 = grayQImageToMat(m_image);
+    const cv::Mat gray0 = m_grayImage;
     if (gray0.empty()) {
         m_shapeMatchDiagnostics = QStringLiteral("Shape template build failed: input image must already be 8-bit grayscale");
         setStatus(m_shapeMatchDiagnostics);
@@ -5672,7 +5836,7 @@ bool IntegratedDemoController::loadShapeGroundTruth(const QString& pathOrUrl)
         return false;
     }
 
-    if (m_image.isNull()) {
+    if (!hasCurrentImage()) {
         m_shapeGroundTruth = std::move(groundTruth);
         setStatus(QStringLiteral("Ground truth loaded: %1 instances. Load the matching image before setting ROI.")
                       .arg(static_cast<int>(m_shapeGroundTruth.instances.size())));
@@ -5683,7 +5847,7 @@ bool IntegratedDemoController::loadShapeGroundTruth(const QString& pathOrUrl)
                                           groundTruth.trainingRoi.y(),
                                           groundTruth.trainingRoi.width(),
                                           groundTruth.trainingRoi.height(),
-                                          m_image.size());
+                                          currentImageSize());
     if (roi.width() < 16 || roi.height() < 16) {
         setStatus(QStringLiteral("Load ground truth failed: training ROI is outside image or too small"));
         return false;
@@ -5775,7 +5939,7 @@ bool IntegratedDemoController::loadFindGroundTruth(const QString& pathOrUrl)
 
 bool IntegratedDemoController::applyFindGroundTruthToCalipers()
 {
-    if (!m_display || m_image.isNull() || !m_findGroundTruth.valid) {
+    if (!m_display || !hasCurrentImage() || !m_findGroundTruth.valid) {
         return false;
     }
 
@@ -5869,12 +6033,12 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     using namespace VisionTools::Matching::ShapeMatch;
 
     QVariantMap output;
-    if (m_image.isNull()) {
+    if (!hasCurrentImage()) {
         m_shapeMatchDiagnostics = QStringLiteral("Coarse shape match failed: image not ready");
         QString reportPath;
         QString reportError;
         const bool reportSaved = saveCoarseFailureReport(m_shapeMatchDiagnostics,
-                                                         m_image,
+                                                         currentImageView(),
                                                          m_shapeTemplateRoi,
                                                          m_shapeTemplateModel.isValid(),
                                                          &reportPath,
@@ -5895,7 +6059,7 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
         QString reportPath;
         QString reportError;
         const bool reportSaved = saveCoarseFailureReport(m_shapeMatchDiagnostics,
-                                                         m_image,
+                                                         currentImageView(),
                                                          m_shapeTemplateRoi,
                                                          false,
                                                          &reportPath,
@@ -5912,7 +6076,7 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
         return output;
     }
 
-    const cv::Mat gray0 = grayQImageToMat(m_image);
+    const cv::Mat gray0 = m_grayImage;
     if (gray0.empty()) {
         m_shapeMatchDiagnostics = QStringLiteral("Coarse shape match failed: input image must already be 8-bit grayscale");
         setStatus(m_shapeMatchDiagnostics);
@@ -6018,8 +6182,8 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     pyramidReport.insert(QStringLiteral("ok"), pyramidResult.ok);
     pyramidReport.insert(QStringLiteral("algorithm"), QStringLiteral("PyramidShapeMatcherV1"));
     pyramidReport.insert(QStringLiteral("message"), QString::fromStdString(pyramidResult.message));
-    pyramidReport.insert(QStringLiteral("imageWidth"), m_image.width());
-    pyramidReport.insert(QStringLiteral("imageHeight"), m_image.height());
+    pyramidReport.insert(QStringLiteral("imageWidth"), currentImageWidth());
+    pyramidReport.insert(QStringLiteral("imageHeight"), currentImageHeight());
     pyramidReport.insert(QStringLiteral("templateRoi0"), rectToJson(m_shapeTemplateRoi));
     pyramidReport.insert(QStringLiteral("templatePointCount"), m_shapeTemplateModel.pointCount());
     pyramidReport.insert(QStringLiteral("templateBBox0"), cvRectToJson(m_shapeTemplateModel.bbox0));
@@ -6382,8 +6546,8 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     fullResReport.insert(QStringLiteral("ok"), voteResult.ok);
     fullResReport.insert(QStringLiteral("algorithm"), QStringLiteral("DirectDirectionDistanceField"));
     fullResReport.insert(QStringLiteral("message"), m_shapeMatchDiagnostics);
-    fullResReport.insert(QStringLiteral("imageWidth"), m_image.width());
-    fullResReport.insert(QStringLiteral("imageHeight"), m_image.height());
+    fullResReport.insert(QStringLiteral("imageWidth"), currentImageWidth());
+    fullResReport.insert(QStringLiteral("imageHeight"), currentImageHeight());
     fullResReport.insert(QStringLiteral("templateRoi0"), rectToJson(m_shapeTemplateRoi));
     fullResReport.insert(QStringLiteral("templatePointCount"), m_shapeTemplateModel.pointCount());
     fullResReport.insert(QStringLiteral("templateBBox0"), cvRectToJson(m_shapeTemplateModel.bbox0));
@@ -6492,7 +6656,7 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
         QString reportPath;
         QString reportError;
         const bool reportSaved = saveCoarseFailureReport(m_shapeMatchDiagnostics,
-                                                         m_image,
+                                                         currentImageView(),
                                                          m_shapeTemplateRoi,
                                                          true,
                                                          &reportPath,
@@ -6618,8 +6782,8 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchWithParams(const QVaria
     report.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
     report.insert(QStringLiteral("ok"), ok);
     report.insert(QStringLiteral("message"), selectionMessage);
-    report.insert(QStringLiteral("imageWidth"), m_image.width());
-    report.insert(QStringLiteral("imageHeight"), m_image.height());
+    report.insert(QStringLiteral("imageWidth"), currentImageWidth());
+    report.insert(QStringLiteral("imageHeight"), currentImageHeight());
     report.insert(QStringLiteral("templateRoi0"), rectToJson(m_shapeTemplateRoi));
     report.insert(QStringLiteral("templatePointCount"), m_shapeTemplateModel.pointCount());
     report.insert(QStringLiteral("templateBBox0"), cvRectToJson(m_shapeTemplateModel.bbox0));
@@ -7186,21 +7350,21 @@ bool IntegratedDemoController::buildShapeTemplateV2FromCurrentModelRoiWithParams
         setStatus(QStringLiteral("Display not ready"));
         return false;
     }
-    if (m_image.isNull()) {
+    if (!hasCurrentImage()) {
         m_shapeMatchDiagnostics = QStringLiteral("ShapeMatchV2 build failed: image not ready");
         setStatus(m_shapeMatchDiagnostics);
         return false;
     }
 
     const QRectF roiF = m_display->modelRoi();
-    const QRect roi = normalizedImageRect(roiF.x(), roiF.y(), roiF.width(), roiF.height(), m_image.size());
+    const QRect roi = normalizedImageRect(roiF.x(), roiF.y(), roiF.width(), roiF.height(), currentImageSize());
     if (roi.width() < 16 || roi.height() < 16) {
         m_shapeMatchDiagnostics = QStringLiteral("ShapeMatchV2 build failed: ROI is too small");
         setStatus(m_shapeMatchDiagnostics);
         return false;
     }
 
-    const cv::Mat gray0 = grayQImageToMat(m_image);
+    const cv::Mat gray0 = m_grayImage;
     if (gray0.empty()) {
         m_shapeMatchDiagnostics = QStringLiteral("ShapeMatchV2 build failed: input image must already be 8-bit grayscale");
         setStatus(m_shapeMatchDiagnostics);
@@ -7328,7 +7492,7 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchV2()
 QVariantMap IntegratedDemoController::runCoarseShapeMatchV2WithParams(const QVariantMap& params)
 {
     QVariantMap output;
-    if (m_image.isNull()) {
+    if (!hasCurrentImage()) {
         m_shapeMatchDiagnostics = QStringLiteral("ShapeMatchV2 coarse match failed: image not ready");
         setStatus(m_shapeMatchDiagnostics);
         output.insert(QStringLiteral("ok"), false);
@@ -7343,7 +7507,7 @@ QVariantMap IntegratedDemoController::runCoarseShapeMatchV2WithParams(const QVar
         return output;
     }
 
-    const cv::Mat gray0 = grayQImageToMat(m_image);
+    const cv::Mat gray0 = m_grayImage;
     if (gray0.empty()) {
         m_shapeMatchDiagnostics = QStringLiteral("ShapeMatchV2 coarse match failed: input image must already be 8-bit grayscale");
         setStatus(m_shapeMatchDiagnostics);
@@ -7627,11 +7791,11 @@ void IntegratedDemoController::runFindCircleRegressionInternal(bool robustOff, c
         return;
     }
 
-    m_image = createCircleRegressionImage();
+    setCurrentImage(createCircleRegressionImage());
     m_imageKind = DemoImageKind::CircleSynthetic;
     m_display->setKeepViewTransformOnNewImage(false);
     m_display->setAutoFitOnNewImage(true);
-    m_display->setImage(m_image);
+    updateDisplayImage();
     m_display->fitToWindow();
     m_display->clearAllToolGraphics();
     createRegressionCircleCalipers();
@@ -7672,7 +7836,7 @@ void IntegratedDemoController::runFindCircleRegressionInternal(bool robustOff, c
 
     VisionTools::FindCircleTool tool;
     tool.setParams(params);
-    const VisionTools::FindCircleResult result = tool.run(VisionTools::ImageView(m_image), region);
+    const VisionTools::FindCircleResult result = tool.run(VisionTools::ImageView(currentImageView()), region);
 
     ToolResultDisplayAdapter::showFindCircle(m_display, QStringLiteral("FindCircle_1"), region, result);
 

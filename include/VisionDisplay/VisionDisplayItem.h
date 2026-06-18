@@ -9,6 +9,7 @@
 #include "VisionDisplay/VisionDisplay_global.h"
 
 #include <QImage>
+#include <QByteArray>
 #include <QLineF>
 #include <QList>
 #include <QPointF>
@@ -17,6 +18,8 @@
 #include <QVariantList>
 #include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
+
+#include <memory>
 
 class QHoverEvent;
 class QKeyEvent;
@@ -112,9 +115,12 @@ public:
     // Thread-safe frame entry points. QImage input keeps Qt implicit sharing when possible;
     // raw input is copied into display-owned storage.
     void setImage(const QImage& image);
+    void setGray8ImageData(const uchar* data, int width, int height, int stride);
+    void setSharedGray8ImageData(const uchar* data, int width, int height, int stride, std::shared_ptr<const void> owner);
     Q_INVOKABLE void clearImage();
     void updateFrame(const QImage& image);
     void updateFrame(const uchar* data, int width, int height, int stride, int pixelFormat);
+    void updateSharedGray8Frame(const uchar* data, int width, int height, int stride, std::shared_ptr<const void> owner);
 
     Q_INVOKABLE void fitToWindow();
     Q_INVOKABLE bool loadImage(const QString& pathOrUrl);
@@ -315,10 +321,16 @@ private:
     void applyFrame(FrameData frame);
     static FrameData frameFromImage(const QImage& image);
     static FrameData frameFromRaw(const uchar* data, int width, int height, int stride, PixelFormat pixelFormat);
+    static FrameData frameFromSharedGray8(const uchar* data, int width, int height, int stride, std::shared_ptr<const void> owner);
     void markOverlayDirty();
 
     QImage m_image;
+    QByteArray m_pendingGray8Frame;
+    const uchar* m_pendingGray8Data = nullptr;
+    qsizetype m_pendingGray8ByteSize = 0;
+    std::shared_ptr<const void> m_pendingGray8Owner;
     QSize m_imageSize;
+    int m_pendingGray8Stride = 0;
     quint64 m_frameSequence = 0;
     bool m_textureDirty = true;
     bool m_overlayDirty = true;

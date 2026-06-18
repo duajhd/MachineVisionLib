@@ -37,7 +37,7 @@ endfunction()
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Quick Concurrent)
+find_package(Qt6 REQUIRED COMPONENTS Core Quick Concurrent GuiPrivate ShaderTools)
 find_package(OpenCV REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(ZLIB REQUIRED)
@@ -88,6 +88,16 @@ target_include_directories(VisionDisplay
 
 target_link_libraries(VisionDisplay
     PUBLIC Qt6::Quick
+    PRIVATE Qt6::GuiPrivate
+)
+
+qt6_add_shaders(VisionDisplay "visiondisplay_shaders"
+    GLSL "300 es,130"
+    PREFIX
+        "/VisionDisplay"
+    FILES
+        "shaders/gray8rhiimage.vert"
+        "shaders/gray8rhiimage.frag"
 )
 
 enable_msvc_asan(VisionDisplay)

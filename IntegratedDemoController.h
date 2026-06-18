@@ -9,6 +9,8 @@
 #include <QString>
 #include <QVariantMap>
 
+#include <opencv2/core.hpp>
+
 #include <vector>
 
 #include "VisionTools/Matching/GrayTemplate.h"
@@ -263,10 +265,22 @@ private:
     void showFindCircleGroundTruth();
     void runFindCircleRegressionInternal(bool robustOff, const QString& label);
     QString saveSingleCaliperDiagnosticsToFile() const;
+    bool hasCurrentImage() const;
+    int currentImageWidth() const;
+    int currentImageHeight() const;
+    QSize currentImageSize() const;
+    QImage currentImageView() const;
+    void setCurrentImage(const QImage& image);
+    void setCurrentImage(const cv::Mat& gray);
+    bool ensureGrayImageStorage(int width, int height);
+    void assignGrayImageFromStorage(int width, int height);
+    bool copyToReusableGrayImage(const cv::Mat& gray);
+    void updateDisplayImage();
     void setStatus(const QString& status);
 
     QPointer<VisionDisplay::VisionDisplayItem> m_display;
-    QImage m_image;
+    cv::Mat m_grayImageStorage;
+    cv::Mat m_grayImage;
     DemoImageKind m_imageKind = DemoImageKind::CircleSynthetic;
     QString m_status;
     QString m_circleDiagnostics;
